@@ -59,10 +59,11 @@ func dimsOfBytes(b []byte) (int, int, bool) {
 // dimsOfHeaderBytes parses fixed-offset image headers (PNG, GIF, WebP, BMP)
 // directly from the leading bytes without allocating or reading pixel data.
 func dimsOfHeaderBytes(b []byte) (int, int, bool) {
-	// PNG: 8-byte signature + IHDR chunk (width/height at bytes 16..24).
+	// PNG: 8-byte signature + 13-byte IHDR chunk (width/height at bytes 16..24).
 	if len(b) >= 24 &&
 		b[0] == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G' &&
 		b[4] == '\r' && b[5] == '\n' && b[6] == 0x1a && b[7] == '\n' &&
+		binary.BigEndian.Uint32(b[8:12]) == 13 &&
 		b[12] == 'I' && b[13] == 'H' && b[14] == 'D' && b[15] == 'R' {
 		w := int(binary.BigEndian.Uint32(b[16:20]))
 		h := int(binary.BigEndian.Uint32(b[20:24]))
@@ -107,16 +108,21 @@ func dimsOfHeaderBytes(b []byte) (int, int, bool) {
 				}
 			}
 		case len(b) >= 30 && b[12] == 'V' && b[13] == 'P' && b[14] == '8' && b[15] == 'X':
-			// Extended VP8X header: 24-bit (width-1) at 24..27, (height-1) at 27..30.
-			w := 1 + (int(b[24]) | int(b[25])<<8 | int(b[26])<<16)
-			h := 1 + (int(b[27]) | int(b[28])<<8 | int(b[29])<<16)
-			if w > 0 && h > 0 {
-				return w, h, true
+			// Extended VP8X header (RFC 9649 §2.7): chunk size MUST be 10,
+			// reserved flag bits (0, 6, 7) and bytes 21..23 MUST be 0,
+			// followed by 24-bit (width-1) at 24..27 and (height-1) at 27..30.
+			if binary.LittleEndian.Uint32(b[16:20]) == 10 &&
+				b[20]&0xc1 == 0 && b[21] == 0 && b[22] == 0 && b[23] == 0 {
+				w := 1 + (int(b[24]) | int(b[25])<<8 | int(b[26])<<16)
+				h := 1 + (int(b[27]) | int(b[28])<<8 | int(b[29])<<16)
+				if w > 0 && h > 0 {
+					return w, h, true
+				}
 			}
 		}
 		return 0, 0, false
 	}
-	// BMP: "BM" + DIB header (CORE=12 or INFO/V4/V5>=40).
+	// BMP: "BM" + standard DIB header (CORE=12, INFO=40, V2=52, V3=56, OS2V2=64, V4=108, V5=124).
 	if len(b) >= 26 && b[0] == 'B' && b[1] == 'M' {
 		dibSize := binary.LittleEndian.Uint32(b[14:18])
 		if dibSize == 12 {
@@ -125,7 +131,7 @@ func dimsOfHeaderBytes(b []byte) (int, int, bool) {
 			if w > 0 && h > 0 {
 				return w, h, true
 			}
-		} else if dibSize >= 40 {
+		} else if dibSize == 40 || dibSize == 52 || dibSize == 56 || dibSize == 64 || dibSize == 108 || dibSize == 124 {
 			w := int(int32(binary.LittleEndian.Uint32(b[18:22])))
 			h := int(int32(binary.LittleEndian.Uint32(b[22:26])))
 			if h < 0 {

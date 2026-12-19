@@ -182,6 +182,22 @@ func TestImageFormatsAndBase64Variants(t *testing.T) {
 			}
 		})
 	}
+
+	// Corrupt VP8X / PNG / BMP headers must return 0 instead of mis-parsing garbage dimensions.
+	corruptVP8X := append([]byte("RIFF\x00\x00\x00\x00WEBPVP8X-corrupt"), make([]byte, 64)...)
+	if got := btdby4.CountImageBytes(corruptVP8X); got != 0 {
+		t.Errorf("CountImageBytes(corruptVP8X) = %d, want 0", got)
+	}
+	corruptVP8XReserved := makeWebPVP8XExtended(640, 480)
+	corruptVP8XReserved[21] = 0x55
+	if got := btdby4.CountImageBytes(corruptVP8XReserved); got != 0 {
+		t.Errorf("CountImageBytes(corruptVP8XReserved) = %d, want 0", got)
+	}
+	corruptBMP := makeBMPInfo(500, 400)
+	binary.LittleEndian.PutUint32(corruptBMP[14:18], 99999)
+	if got := btdby4.CountImageBytes(corruptBMP); got != 0 {
+		t.Errorf("CountImageBytes(corruptBMP) = %d, want 0", got)
+	}
 }
 
 func TestCountImageSizeExtremeDimensions(t *testing.T) {
