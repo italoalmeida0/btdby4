@@ -1,6 +1,8 @@
 package codec
 
 import (
+	"runtime"
+	"strings"
 	"sync"
 	"unicode"
 	"unicode/utf8"
@@ -103,32 +105,6 @@ func decodeAt(s string, pos int) (rune, int) {
 		return utf8.RuneError, 1
 	}
 	return r, size
-}
-
-func matchContraAt(s string, pos int) int {
-	if s[pos] != '\'' {
-		return 0
-	}
-	if pos+1 >= len(s) {
-		return 0
-	}
-	c := s[pos+1]
-	switch {
-	case c == 's' || c == 'S' || c == 't' || c == 'T' || c == 'm' || c == 'M' || c == 'd' || c == 'D':
-		return 2
-	case c == 'r' || c == 'R' || c == 'v' || c == 'V':
-		if pos+2 < len(s) && (s[pos+2] == 'e' || s[pos+2] == 'E') {
-			return 3
-		}
-		return 0
-	case c == 'l' || c == 'L':
-		if pos+2 < len(s) && (s[pos+2] == 'l' || s[pos+2] == 'L') {
-			return 3
-		}
-		return 0
-	default:
-		return 0
-	}
 }
 
 func scanLetters(s string, n, i int) int {
@@ -298,41 +274,22 @@ func splitRune(s string, pos int, r0 rune, size0 int) int {
 	if isL(r0) {
 		return scanLetters(s, n, pos+size0) - pos
 	}
-	m := pos
-	sz := size0
-	for m < n && m-pos < 3+sz {
-		var r rune
-		var size int
-		if s[m] < 0x80 {
-			r, size = rune(s[m]), 1
-		} else {
-			r, size = decodeAt(s, m)
-		}
-		if !isN(r) {
-			break
-		}
-		m += size
-		if m-pos >= 3 && s[m-1] < 0x80 {
-			break
-		}
-	}
-	if m > pos {
-		cnt := 0
-		for q := pos; q < m; {
-			_, size := decodeAt(s, q)
-			q += size
-			cnt++
-			if cnt >= 3 {
+	if isN(r0) {
+		end := pos + size0
+		cnt := 1
+		for end < n && cnt < 3 {
+			var r rune
+			var size int
+			if s[end] < 0x80 {
+				r, size = rune(s[end]), 1
+			} else {
+				r, size = decodeAt(s, end)
+			}
+			if !isN(r) {
 				break
 			}
-		}
-		if cnt > 3 {
-			cnt = 3
-		}
-		end := pos
-		for i := 0; i < cnt; i++ {
-			_, size := decodeAt(s, end)
 			end += size
+			cnt++
 		}
 		return end - pos
 	}
@@ -359,7 +316,7 @@ type shardCache struct {
 }
 
 type fastCodec struct {
-	rankOf map[string]uint32
+	rankOf vocab
 	shards [16]shardCache
 }
 
@@ -371,19 +328,41 @@ var (
 func getFast() *fastCodec {
 	fastOnce.Do(func() {
 		BaseVocabOnce.Do(BaseVocabInit)
-		r := make(map[string]uint32, len(BaseVocab)+1)
-		for k, v := range BaseVocab {
-			r[k] = uint32(v)
-		}
-		fast = &fastCodec{rankOf: r}
+		fast = &fastCodec{rankOf: BaseVocab}
 		for i := range fast.shards {
-			fast.shards[i].cache = make(map[string]int)
+			fast.shards[i].cache = make(map[string]int, 256)
 		}
 	})
 	return fast
 }
 
-const maxRank = uint32(0xFFFFFFFF)
+const (
+	maxRank          = uint32(0xFFFFFFFF)
+	pieceCacheMaxLen = 128
+)
+
+func fastShardHash(s string) uint32 {
+	n := len(s)
+	h := uint32(2166136261) ^ uint32(n)
+	h *= 16777619
+	if n <= 32 {
+		for i := 0; i < n; i++ {
+			h = (h ^ uint32(s[i])) * 16777619
+		}
+		return h ^ (h >> 16)
+	}
+	for i := 0; i < 12; i++ {
+		h = (h ^ uint32(s[i])) * 16777619
+	}
+	mid := n/2 - 4
+	for i := mid; i < mid+8; i++ {
+		h = (h ^ uint32(s[i])) * 16777619
+	}
+	for i := n - 12; i < n; i++ {
+		h = (h ^ uint32(s[i])) * 16777619
+	}
+	return h ^ (h >> 16)
+}
 
 func (f *fastCodec) countPiece(piece string) int {
 	if len(piece) <= 1 {
@@ -392,11 +371,10 @@ func (f *fastCodec) countPiece(piece string) int {
 	if _, ok := f.rankOf[piece]; ok {
 		return 1
 	}
-	h := uint32(2166136261)
-	for i := 0; i < len(piece); i++ {
-		h = (h ^ uint32(piece[i])) * 16777619
+	if len(piece) > pieceCacheMaxLen {
+		return f.countBPE(piece)
 	}
-	s := &f.shards[h&15]
+	s := &f.shards[fastShardHash(piece)&15]
 	s.mu.RLock()
 	v, ok := s.cache[piece]
 	s.mu.RUnlock()
@@ -406,9 +384,12 @@ func (f *fastCodec) countPiece(piece string) int {
 	n := f.countBPE(piece)
 	s.mu.Lock()
 	if len(s.cache) >= 4096 {
-		s.cache = make(map[string]int, 4096)
+		s.cache = make(map[string]int, 256)
 	}
-	s.cache[piece] = n
+	// Clone piece so caching a slice never pins a large backing request buffer.
+	if _, exists := s.cache[piece]; !exists {
+		s.cache[strings.Clone(piece)] = n
+	}
 	s.mu.Unlock()
 	return n
 }
@@ -529,27 +510,15 @@ func (f *fastCodec) countBPE(piece string) int {
 		}
 		r := f.pairRank(piece, i, k)
 		if r != top.rank {
-			if r != maxRank {
-				h = pushHeap(h, heapItem{r, i})
-			}
 			continue
 		}
 		alive[j] = false
 		nxt[i] = k
 		prv[k] = i
 		count--
-		if kk := nxt[k]; kk >= 0 && kk <= n && alive[kk] {
-			if nn := nxt[kk]; nn >= 0 && nn <= n {
-				if r2 := f.pairRank(piece, k, nn); r2 != maxRank {
-					h = pushHeap(h, heapItem{r2, k})
-				}
-			}
-		}
-		if kk := nxt[i]; kk >= 0 && kk <= n && alive[kk] {
-			if nn := nxt[kk]; nn >= 0 && nn <= n {
-				if r2 := f.pairRank(piece, i, nn); r2 != maxRank {
-					h = pushHeap(h, heapItem{r2, i})
-				}
+		if nn := nxt[k]; nn >= 0 && nn <= n {
+			if r2 := f.pairRank(piece, i, nn); r2 != maxRank {
+				h = pushHeap(h, heapItem{r2, i})
 			}
 		}
 		if p := prv[i]; p >= 0 && alive[p] {
@@ -604,7 +573,7 @@ func (f *fastCodec) pairRank(piece string, a, d int) uint32 {
 		return maxRank
 	}
 	if r, ok := f.rankOf[piece[a:d]]; ok {
-		return r
+		return uint32(r)
 	}
 	return maxRank
 }
@@ -613,58 +582,73 @@ func FastCountNoErr(input string) (int, error) {
 	return FastCount(input), nil
 }
 
-const textCacheMax = 4096
+const textCacheMinLen = 64
+
+var (
+	textCacheMaxLen          = 256 * 1024
+	textCacheShardMaxEntries = 512
+	textCacheShardMaxBytes   = 2 * 1024 * 1024
+)
+
+func init() {
+	if runtime.GOARCH == "wasm" {
+		textCacheMaxLen = 64 * 1024
+		textCacheShardMaxEntries = 256
+		textCacheShardMaxBytes = 512 * 1024
+	}
+}
 
 type textCacheShard struct {
-	mu sync.Mutex
-	m  map[string]int
+	mu    sync.RWMutex
+	m     map[string]int
+	bytes int
 }
 
 var textCacheShards [16]textCacheShard
 
-func textCacheLoad(s string) (int, bool) {
-	h := uint32(2166136261)
-	for i := 0; i < len(s); i++ {
-		h = (h ^ uint32(s[i])) * 16777619
-	}
-	sh := &textCacheShards[h&15]
-	sh.mu.Lock()
-	defer sh.mu.Unlock()
+func textCacheLoad(shard uint32, s string) (int, bool) {
+	sh := &textCacheShards[shard]
+	sh.mu.RLock()
 	if sh.m == nil {
+		sh.mu.RUnlock()
 		return 0, false
 	}
 	v, ok := sh.m[s]
+	sh.mu.RUnlock()
 	return v, ok
 }
 
-func textCacheStore(s string, n int) {
-	h := uint32(2166136261)
-	for i := 0; i < len(s); i++ {
-		h = (h ^ uint32(s[i])) * 16777619
-	}
-	sh := &textCacheShards[h&15]
+func textCacheStore(shard uint32, s string, n int) {
+	sh := &textCacheShards[shard]
 	sh.mu.Lock()
-	defer sh.mu.Unlock()
 	if sh.m == nil {
-		sh.m = make(map[string]int, 256)
+		sh.m = make(map[string]int, 64)
 	}
-	if len(sh.m) >= textCacheMax/16 {
-		sh.m = make(map[string]int, 256)
+	if _, exists := sh.m[s]; exists {
+		sh.mu.Unlock()
+		return
 	}
-	sh.m[s] = n
+	if len(sh.m) >= textCacheShardMaxEntries || sh.bytes+len(s) > textCacheShardMaxBytes {
+		sh.m = make(map[string]int, 64)
+		sh.bytes = 0
+	}
+	// Clone s so caching a substring never retains a larger JSON/file buffer.
+	sh.m[strings.Clone(s)] = n
+	sh.bytes += len(s)
+	sh.mu.Unlock()
 }
 
 func FastCount(input string) int {
-	if len(input) >= 64 {
-		if v, ok := textCacheLoad(input); ok {
+	if len(input) >= textCacheMinLen && len(input) <= textCacheMaxLen {
+		shard := fastShardHash(input) & 15
+		if v, ok := textCacheLoad(shard, input); ok {
 			return v
 		}
+		n := getFast().countText(input)
+		textCacheStore(shard, input, n)
+		return n
 	}
-	n := getFast().countText(input)
-	if len(input) >= 64 {
-		textCacheStore(input, n)
-	}
-	return n
+	return getFast().countText(input)
 }
 
 func (f *fastCodec) countText(input string) int {

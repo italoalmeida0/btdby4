@@ -1,24 +1,28 @@
 package btdby4
 
 import (
-	json "github.com/goccy/go-json"
 	"runtime"
+	"strings"
 	"sync"
+
+	json "github.com/goccy/go-json"
 
 	"github.com/italoalmeida0/btdby4/codec"
 )
 
 type ChatMessage struct {
-	Role       string `json:"role"`
-	Content    any    `json:"content,omitempty"`
-	ToolCalls  []ChatToolCall `json:"tool_calls,omitempty"`
-	ToolCallID string `json:"tool_call_id,omitempty"`
-	Name       string `json:"name,omitempty"`
+	Role             string         `json:"role"`
+	Content          any            `json:"content,omitempty"`
+	ReasoningContent string         `json:"reasoning_content,omitempty"`
+	Refusal          string         `json:"refusal,omitempty"`
+	ToolCalls        []ChatToolCall `json:"tool_calls,omitempty"`
+	ToolCallID       string         `json:"tool_call_id,omitempty"`
+	Name             string         `json:"name,omitempty"`
 }
 
 type ChatToolCall struct {
-	ID       string `json:"id,omitempty"`
-	Type     string `json:"type,omitempty"`
+	ID       string       `json:"id,omitempty"`
+	Type     string       `json:"type,omitempty"`
 	Function ChatFunction `json:"function"`
 }
 
@@ -28,7 +32,7 @@ type ChatFunction struct {
 }
 
 type ChatTool struct {
-	Type     string `json:"type,omitempty"`
+	Type     string          `json:"type,omitempty"`
 	Function ChatFunctionDef `json:"function"`
 }
 
@@ -46,8 +50,6 @@ type ChatRequest struct {
 }
 
 // CountChatRequest counts a full Chat Completions request.
-// NOTE: chat hot path is fused in kvCountChatRequest (single walk);
-// this stays for struct-based callers.
 func CountChatRequest(req ChatRequest, opts Options) (Breakdown, error) {
 	var out Breakdown
 	if req.System != nil {
@@ -58,19 +60,33 @@ func CountChatRequest(req ChatRequest, opts Options) (Breakdown, error) {
 		out.System = n
 	}
 	out.ByMessage = make([]int, len(req.Messages))
-	if len(req.Messages) >= 32 {
-		countChatMessagesParallel(req.Messages, opts, out.ByMessage, &out.Messages, &out.Images, &out.ImageCount)
+	if len(req.Messages) >= 32 && runtime.GOMAXPROCS(0) > 1 {
+		byImg := make([]int, len(req.Messages))
+		if err := countChatMessagesParallel(req.Messages, opts, out.ByMessage, byImg, &out.Messages, &out.Images, &out.ImageCount); err != nil {
+			return out, err
+		}
+		if out.ImageCount > 0 {
+			out.ByMessageImages = byImg
+		}
 	} else {
+		var byImg []int
 		for i, m := range req.Messages {
-			n, imgs, err := countChatMessage(m, opts)
+			n, imgs, cnt, err := countChatMessage(m, opts)
 			if err != nil {
 				return out, err
 			}
 			out.ByMessage[i] = n
 			out.Messages += n
 			out.Images += imgs
-			out.ImageCount += chatImagesIn(m.Content)
+			out.ImageCount += cnt
+			if cnt > 0 {
+				if byImg == nil {
+					byImg = make([]int, len(req.Messages))
+				}
+				byImg[i] = imgs
+			}
 		}
+		out.ByMessageImages = byImg
 	}
 	out.ByTool = make([]int, 0, len(req.Tools))
 	for _, t := range req.Tools {
@@ -88,29 +104,25 @@ func CountChatRequest(req ChatRequest, opts Options) (Breakdown, error) {
 }
 
 // CountChatRequestJSON counts a full request from raw JSON.
-// The request is decoded once and then counted + linearized in a
-// single walk (kvCountChatRequest) shared with the KV cache path:
-// KvLookup reuses this so a gateway call pays one parse, not two.
 func CountChatRequestJSON(raw []byte, opts Options) (Breakdown, error) {
 	var req ChatRequest
 	if err := json.UnmarshalNoEscape(raw, &req); err != nil {
 		return Breakdown{}, err
 	}
-	bd, _, err := kvCountChatRequest(req, opts)
-	return bd, err
+	return CountChatRequest(req, opts)
 }
 
 // CountChatMessage counts a single message.
 func CountChatMessage(msg ChatMessage, opts Options) (BlockBreakdown, error) {
 	var out BlockBreakdown
-	tokens, images, err := countChatMessage(msg, opts)
+	tokens, images, cnt, err := countChatMessage(msg, opts)
 	if err != nil {
 		return out, err
 	}
 	out.Tokens = tokens
 	out.Images = images
 	out.TextTokens = tokens - images
-	out.ImageCount = chatImagesIn(msg.Content)
+	out.ImageCount = cnt
 	return out, nil
 }
 
@@ -126,16 +138,14 @@ func CountChatMessageJSON(raw []byte, opts Options) (BlockBreakdown, error) {
 // CountChatPart counts a single content part.
 func CountChatPart(part map[string]any, opts Options) (BlockBreakdown, error) {
 	var out BlockBreakdown
-	tokens, images, err := countChatPart(part, opts)
+	tokens, images, cnt, err := countChatPart(part, opts)
 	if err != nil {
 		return out, err
 	}
 	out.Tokens = tokens
 	out.Images = images
 	out.TextTokens = tokens - images
-	if part["type"] == "image_url" && !opts.IgnoreImages {
-		out.ImageCount = 1
-	}
+	out.ImageCount = cnt
 	return out, nil
 }
 
@@ -162,16 +172,20 @@ func CountChatToolJSON(raw []byte) (int, error) {
 	return countChatTool(tool)
 }
 
-func countChatMessagesParallel(msgs []ChatMessage, opts Options, byMsg []int, totalMsgs, totalImgs, totalImgCount *int) {
+func countChatMessagesParallel(msgs []ChatMessage, opts Options, byMsg, byImg []int, totalMsgs, totalImgs, totalImgCount *int) error {
 	var wg sync.WaitGroup
-	workers := runtime.NumCPU()
+	workers := runtime.GOMAXPROCS(0)
 	if workers > len(msgs) {
 		workers = len(msgs)
+	}
+	if workers < 1 {
+		workers = 1
 	}
 	chunk := (len(msgs) + workers - 1) / workers
 	msgSums := make([]int, workers)
 	imgSums := make([]int, workers)
 	cntSums := make([]int, workers)
+	errs := make([]error, workers)
 	for w := 0; w < workers; w++ {
 		start := w * chunk
 		end := start + chunk
@@ -186,14 +200,16 @@ func countChatMessagesParallel(msgs []ChatMessage, opts Options, byMsg []int, to
 			defer wg.Done()
 			ms, is, cs := 0, 0, 0
 			for i := start; i < end; i++ {
-				n, imgs, err := countChatMessage(msgs[i], opts)
+				n, imgs, cnt, err := countChatMessage(msgs[i], opts)
 				if err != nil {
-					continue
+					errs[w] = err
+					return
 				}
 				byMsg[i] = n
+				byImg[i] = imgs
 				ms += n
 				is += imgs
-				cs += chatImagesIn(msgs[i].Content)
+				cs += cnt
 			}
 			msgSums[w] = ms
 			imgSums[w] = is
@@ -201,66 +217,99 @@ func countChatMessagesParallel(msgs []ChatMessage, opts Options, byMsg []int, to
 		}(w, start, end)
 	}
 	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
 	for w := range msgSums {
 		*totalMsgs += msgSums[w]
 		*totalImgs += imgSums[w]
 		*totalImgCount += cntSums[w]
 	}
+	return nil
 }
 
-func countChatMessage(m ChatMessage, opts Options) (tokens, images int, err error) {
+func countChatMessage(m ChatMessage, opts Options) (tokens, images, imgCount int, err error) {
+	extra := 0
+	if m.ReasoningContent != "" {
+		n, err := codec.FastCountNoErr(m.ReasoningContent)
+		if err != nil {
+			return 0, 0, 0, err
+		}
+		extra += n
+	}
+	if m.Refusal != "" {
+		n, err := codec.FastCountNoErr(m.Refusal)
+		if err != nil {
+			return 0, 0, 0, err
+		}
+		extra += n
+	}
+
 	if m.ToolCallID != "" {
 		switch c := m.Content.(type) {
 		case nil:
-			return 0, 0, nil
+			return extra, 0, 0, nil
 		case string:
 			n, err := codec.FastCountNoErr(c)
-			return n, 0, err
+			return extra + n, 0, 0, err
+		case []any:
+			n, imgToks, imgCnt, err := countChatParts(c, opts)
+			return extra + n, imgToks, imgCnt, err
 		default:
 			n, err := codec.FastCountNoErr(jsonString(c))
-			return n, 0, err
+			return extra + n, 0, 0, err
 		}
 	}
+
 	switch c := m.Content.(type) {
 	case nil:
-		return countChatToolCalls(m.ToolCalls, opts, new(int)), 0, nil
+		return extra + countChatToolCalls(m.ToolCalls), 0, 0, nil
 	case string:
 		n, err := codec.FastCountNoErr(c)
 		if err != nil {
-			return 0, 0, err
+			return 0, 0, 0, err
 		}
-		var img int
-		n += countChatToolCalls(m.ToolCalls, opts, &img)
-		return n, img, nil
+		return extra + n + countChatToolCalls(m.ToolCalls), 0, 0, nil
 	case []any:
-		total := 0
-		imgToks := 0
-		for _, b := range c {
-			bm, ok := b.(map[string]any)
-			if !ok {
-				n, err := codec.FastCountNoErr(jsonString(b))
-				if err != nil {
-					return 0, 0, err
-				}
-				total += n
-				continue
-			}
-			n, it, err := countChatPart(bm, opts)
-			if err != nil {
-				return 0, 0, err
-			}
-			total += n
-			imgToks += it
+		n, imgToks, imgCnt, err := countChatParts(c, opts)
+		if err != nil {
+			return 0, 0, 0, err
 		}
-		total += countChatToolCalls(m.ToolCalls, opts, &imgToks)
-		return total, imgToks, nil
+		return extra + n + countChatToolCalls(m.ToolCalls), imgToks, imgCnt, nil
 	default:
 		n, err := codec.FastCountNoErr(jsonString(c))
-		return n, 0, err
+		if err != nil {
+			return 0, 0, 0, err
+		}
+		return extra + n + countChatToolCalls(m.ToolCalls), 0, 0, nil
 	}
 }
 
-func countChatToolCalls(calls []ChatToolCall, opts Options, imgToks *int) int {
+func countChatParts(parts []any, opts Options) (tokens, images, imgCount int, err error) {
+	for _, b := range parts {
+		bm, ok := b.(map[string]any)
+		if !ok {
+			n, err := codec.FastCountNoErr(jsonString(b))
+			if err != nil {
+				return 0, 0, 0, err
+			}
+			tokens += n
+			continue
+		}
+		n, it, cnt, err := countChatPart(bm, opts)
+		if err != nil {
+			return 0, 0, 0, err
+		}
+		tokens += n
+		images += it
+		imgCount += cnt
+	}
+	return tokens, images, imgCount, nil
+}
+
+func countChatToolCalls(calls []ChatToolCall) int {
 	total := 0
 	for _, tc := range calls {
 		n, _ := codec.FastCountNoErr(tc.Function.Name)
@@ -271,18 +320,29 @@ func countChatToolCalls(calls []ChatToolCall, opts Options, imgToks *int) int {
 	return total
 }
 
-func countChatPart(bm map[string]any, opts Options) (tokens, images int, err error) {
+func countChatPart(bm map[string]any, opts Options) (tokens, images, imgCount int, err error) {
 	typ, _ := bm["type"].(string)
 	switch typ {
 	case "text":
 		n, err := codec.FastCountNoErr(strField(bm, "text"))
-		return n, 0, err
+		return n, 0, 0, err
 	case "reasoning_content":
-		n, err := codec.FastCountNoErr(strField(bm, "text"))
-		return n, 0, err
+		s := strField(bm, "text")
+		if s == "" {
+			s = strField(bm, "reasoning_content")
+		}
+		n, err := codec.FastCountNoErr(s)
+		return n, 0, 0, err
+	case "refusal":
+		s := strField(bm, "refusal")
+		if s == "" {
+			s = strField(bm, "text")
+		}
+		n, err := codec.FastCountNoErr(s)
+		return n, 0, 0, err
 	case "image_url":
 		if opts.IgnoreImages {
-			return 0, 0, nil
+			return 0, 0, 0, nil
 		}
 		var url string
 		if inner, ok := bm["image_url"].(map[string]any); ok {
@@ -291,34 +351,50 @@ func countChatPart(bm map[string]any, opts Options) (tokens, images int, err err
 			url, _ = bm["url"].(string)
 		}
 		it := countChatImageURL(url)
-		return it, it, nil
+		return it, it, 1, nil
+	case "file":
+		return countChatFile(bm), 0, 0, nil
 	case "input_audio":
-		return countChatAudio(bm, opts)
+		return countChatAudio(bm)
 	default:
 		n, err := codec.FastCountNoErr(jsonString(bm))
-		return n, 0, err
+		return n, 0, 0, err
 	}
+}
+
+func countChatFile(bm map[string]any) int {
+	total := 0
+	src := bm
+	if inner, ok := bm["file"].(map[string]any); ok {
+		src = inner
+	}
+	if name := strField(src, "filename"); name != "" {
+		total += codec.FastCount(name)
+	}
+	if fd := strField(src, "file_data"); fd != "" {
+		total += estimateBase64DocumentTokens(fd, "")
+	}
+	return total
 }
 
 func countChatImageURL(url string) int {
 	if url == "" {
 		return 0
 	}
-	if idx := indexOf(url, ";base64,"); idx >= 0 {
+	if idx := strings.Index(url, ";base64,"); idx >= 0 {
 		return CountImageBase64(url[idx+8:])
 	}
 	return estimateImageURLTokens()
 }
 
-func countChatAudio(bm map[string]any, opts Options) (int, int, error) {
+func countChatAudio(bm map[string]any) (int, int, int, error) {
 	if inner, ok := bm["input_audio"].(map[string]any); ok {
 		if d, ok := inner["data"].(string); ok && d != "" {
-			n, err := codec.FastCountNoErr(d)
-			return n, 0, err
+			return estimateBase64AudioTokens(d), 0, 0, nil
 		}
 	}
 	n, err := codec.FastCountNoErr(jsonString(bm))
-	return n, 0, err
+	return n, 0, 0, err
 }
 
 func countChatTool(t ChatTool) (int, error) {
@@ -343,27 +419,4 @@ func countChatTool(t ChatTool) (int, error) {
 		total += n
 	}
 	return total, nil
-}
-
-func chatImagesIn(content any) int {
-	arr, ok := content.([]any)
-	if !ok {
-		return 0
-	}
-	n := 0
-	for _, b := range arr {
-		if bm, ok := b.(map[string]any); ok && bm["type"] == "image_url" {
-			n++
-		}
-	}
-	return n
-}
-
-func indexOf(s, sub string) int {
-	for i := 0; i+len(sub) <= len(s); i++ {
-		if s[i:i+len(sub)] == sub {
-			return i
-		}
-	}
-	return -1
 }

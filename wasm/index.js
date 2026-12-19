@@ -1,10 +1,8 @@
-import { createRequire } from "node:module";
-var __require = /* @__PURE__ */ createRequire(import.meta.url);
-
 // crypto_polyfill.js
 if (typeof globalThis !== "undefined" && !globalThis.crypto) {
   try {
-    const nodeCrypto = await import("node:crypto");
+    const cryptoMod = "node:crypto";
+    const nodeCrypto = await import(cryptoMod);
     globalThis.crypto = nodeCrypto.webcrypto || nodeCrypto.default?.webcrypto || nodeCrypto.default;
   } catch {}
 }
@@ -145,14 +143,6 @@ if (typeof globalThis !== "undefined" && !globalThis.crypto) {
         return pathSegments.join("/");
       }
     };
-  }
-  if (!globalThis.crypto) {
-    try {
-      const nodeCrypto = __require("crypto");
-      if (nodeCrypto) {
-        globalThis.crypto = nodeCrypto.webcrypto || nodeCrypto;
-      }
-    } catch {}
   }
   if (!globalThis.crypto) {
     throw new Error("globalThis.crypto is not available, polyfill required (crypto.getRandomValues only)");
@@ -559,6 +549,22 @@ if (typeof globalThis !== "undefined" && !globalThis.crypto) {
 // index.ts
 var cachedInstance = null;
 var initPromise = null;
+function isServerRuntime() {
+  const proc = globalThis.process;
+  return !!(proc && proc.versions && (proc.versions.node || proc.versions.bun));
+}
+async function readLocalFile(target) {
+  const fsMod = "node:fs";
+  const { readFileSync } = await import(fsMod);
+  return readFileSync(target);
+}
+async function fetchWasmBytes(url) {
+  const res = await fetch(url);
+  if (!res.ok) {
+    throw new Error(`Failed to fetch btdby4.wasm from ${url.toString()} (${res.status} ${res.statusText})`);
+  }
+  return res.arrayBuffer();
+}
 async function initBTDby4(wasmSource) {
   if (cachedInstance) {
     return cachedInstance;
@@ -569,28 +575,32 @@ async function initBTDby4(wasmSource) {
   initPromise = (async () => {
     let bytes;
     if (!wasmSource) {
-      if (typeof process !== "undefined" && process.versions && (process.versions.node || process.versions.bun)) {
-        const { readFileSync } = await import("fs");
+      if (isServerRuntime()) {
         const wasmUrl = new URL("btdby4.wasm", import.meta.url);
-        bytes = readFileSync(wasmUrl);
+        bytes = await readLocalFile(wasmUrl);
       } else if (typeof fetch !== "undefined") {
-        const res = await fetch("btdby4.wasm");
-        bytes = await res.arrayBuffer();
+        bytes = await fetchWasmBytes("btdby4.wasm");
       } else {
         throw new Error("Cannot automatically resolve btdby4.wasm in this environment. Please pass wasmSource to initBTDby4().");
       }
     } else if (wasmSource instanceof ArrayBuffer || ArrayBuffer.isView(wasmSource)) {
       bytes = wasmSource;
     } else if (typeof Response !== "undefined" && wasmSource instanceof Response) {
+      if (!wasmSource.ok) {
+        throw new Error(`Failed to load btdby4.wasm from Response (${wasmSource.status} ${wasmSource.statusText})`);
+      }
       bytes = await wasmSource.arrayBuffer();
-    } else if (typeof wasmSource === "string" || wasmSource instanceof URL) {
-      const urlStr = wasmSource.toString();
-      if (typeof process !== "undefined" && process.versions && (process.versions.node || process.versions.bun) && !urlStr.startsWith("http://") && !urlStr.startsWith("https://")) {
-        const { readFileSync } = await import("fs");
-        bytes = readFileSync(urlStr);
+    } else if (wasmSource instanceof URL) {
+      if (isServerRuntime() && wasmSource.protocol === "file:") {
+        bytes = await readLocalFile(wasmSource);
       } else {
-        const res = await fetch(urlStr);
-        bytes = await res.arrayBuffer();
+        bytes = await fetchWasmBytes(wasmSource);
+      }
+    } else if (typeof wasmSource === "string") {
+      if (isServerRuntime() && !wasmSource.startsWith("http://") && !wasmSource.startsWith("https://")) {
+        bytes = await readLocalFile(wasmSource.startsWith("file://") ? new URL(wasmSource) : wasmSource);
+      } else {
+        bytes = await fetchWasmBytes(wasmSource);
       }
     } else {
       throw new Error("Unsupported wasmSource type passed to initBTDby4()");
@@ -626,9 +636,15 @@ async function initBTDby4(wasmSource) {
       countImageBase64(base64Str) {
         return wasm.countImageBase64(base64Str);
       },
-      countImageBytes(bytes2) {
-        const u8 = bytes2 instanceof Uint8Array ? bytes2 : new Uint8Array(bytes2);
-        return wasm.countImageBytes(u8);
+      countImageBytes(input) {
+        if (input instanceof ArrayBuffer) {
+          return wasm.countImageBytes(new Uint8Array(input));
+        }
+        if (ArrayBuffer.isView(input)) {
+          const u8 = input instanceof Uint8Array && input.constructor === Uint8Array ? input : new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+          return wasm.countImageBytes(u8);
+        }
+        return 0;
       },
       countChatRequest(request, options) {
         const res = wasm.countChatRequestJSON(request, !!options?.tight, !!options?.ignoreImages);
@@ -713,18 +729,31 @@ async function initBTDby4(wasmSource) {
         const res = wasm.kvStatsJSON();
         return parseResult(res);
       },
+      kvConfig() {
+        const res = wasm.kvConfigJSON();
+        return parseResult(res);
+      },
       kvInit(options) {
         const res = wasm.kvInit(options?.ttlSeconds ?? 0, options?.maxMB ?? 0, options?.separateProtocol ?? true);
         return parseResult(res);
       },
       kvClear(namespace) {
         wasm.kvClear(namespace ?? "");
+      },
+      kvClearProtocol(protocol, namespace) {
+        wasm.kvClearProtocol(protocol, namespace);
       }
     };
     cachedInstance = instance;
     return instance;
-  })();
+  })().catch((err) => {
+    initPromise = null;
+    throw err;
+  });
   return initPromise;
+}
+function isBTDby4Initialized() {
+  return cachedInstance !== null;
 }
 function getBTDby4() {
   if (!cachedInstance) {
@@ -734,7 +763,8 @@ function getBTDby4() {
 }
 var wasm_default = initBTDby4;
 export {
-  initBTDby4,
+  wasm_default as default,
   getBTDby4,
-  wasm_default as default
+  initBTDby4,
+  isBTDby4Initialized
 };

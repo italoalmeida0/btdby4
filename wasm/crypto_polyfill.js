@@ -1,6 +1,7 @@
 if (typeof globalThis !== "undefined" && !globalThis.crypto) {
   try {
-    const nodeCrypto = await import("node:crypto");
+    const cryptoMod = "node:crypto";
+    const nodeCrypto = await import(cryptoMod);
     globalThis.crypto = nodeCrypto.webcrypto || nodeCrypto.default?.webcrypto || nodeCrypto.default;
   } catch {}
 }

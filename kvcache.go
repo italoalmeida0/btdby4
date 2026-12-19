@@ -1,7 +1,8 @@
 package btdby4
 
 // KvCacheProvider is a high-performance simulation of a real LLM
-// prefix/KV cache, designed to run inside the WASM gateway build.
+// prefix/KV cache, designed to run inside both native Go services and
+// the WASM gateway build.
 //
 // Input:  request payload + protocol + namespace string.
 // The namespace isolates entries the way real providers do, e.g.
@@ -15,26 +16,25 @@ package btdby4
 // Internals:
 //   - one prefix trie (tree) per namespace, so many conversations /
 //     branches can coexist under the same key;
-//   - one node per content block/part in canonical order
+//   - one node per content block/part in canonical KV order
 //     (system/instructions, tools in order, then messages/items in
 //     order, each expanded block-by-block), mimicking real KV order;
 //   - first hash mismatch ends the prefix, the rest is fresh —
 //     exactly like a real prefix cache invalidation;
 //   - block identity is FNV-1a 64 (fast, no alloc), nodes store only
 //     {hash, tokens}, never raw text;
-//   - fixed TTL of 10 minutes, sliding (a hit refreshes the path);
-//   - global memory cap (default 400MB) with automatic LRU
-//     eviction; expiration is lazy + opportunistic sweep.
+//   - configurable sliding TTL (default 10 minutes, refreshed on hit),
+//     enforced per-node on lookup and collected on sweep/stats;
+//   - global memory cap (default 400MB) with automatic LRU eviction.
 
 import (
-	"bytes"
-	"encoding/base64"
-	json "github.com/goccy/go-json"
 	"errors"
-	"image"
+	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	json "github.com/goccy/go-json"
 
 	"github.com/italoalmeida0/btdby4/codec"
 )
@@ -49,6 +49,8 @@ const (
 	// kvNodeBytes approximates one trie node cost:
 	// hash(8) + tokens(8) + lastAccess(8) + map entry/child overhead.
 	kvNodeBytes = int64(128)
+	// kvEntryBytes is the full per-node accounting unit (node + parent map edge).
+	kvEntryBytes = kvNodeBytes + 8
 	// kvSweepEvery triggers an opportunistic expired+overflow sweep.
 	kvSweepEvery = 128
 )
@@ -170,8 +172,27 @@ func KvSetSeparateProtocol(separate bool) {
 	kvSeparateProtocol = separate
 }
 
+// kvNormalizeProtocol maps supported protocol names and aliases to one
+// canonical protocol string ("anthropic", "chat", or "responses").
+func kvNormalizeProtocol(protocol string) (string, error) {
+	switch protocol {
+	case "anthropic", "anthropic-messages", "claude":
+		return "anthropic", nil
+	case "chat", "chat-completions", "openai-chat", "openai":
+		return "chat", nil
+	case "responses", "openai-responses", "response":
+		return "responses", nil
+	default:
+		return "", errUnknownProtocol(protocol)
+	}
+}
+
 // kvKey builds the store key honoring kvSeparateProtocol.
+// Caller must hold kvMu.
 func kvKey(protocol, namespace string) string {
+	if canon, err := kvNormalizeProtocol(protocol); err == nil {
+		protocol = canon
+	}
 	if namespace == "" {
 		namespace = "default"
 	}
@@ -209,35 +230,31 @@ func countChatToolFast(t ChatTool, pStr string) (int, error) {
 }
 
 // kvCountChatRequest counts + linearizes a decoded chat request in ONE walk.
-// Shared by CountChatRequest (drops blocks) and KvLookup (keeps both).
-// Returns (breakdown, blocks, err). ByMessage/ByTool are filled, so the
+// Blocks are emitted in real KV prefix order: system -> tools -> messages.
 // Breakdown is identical to CountChatRequest.
 func kvCountChatRequest(req ChatRequest, opts Options) (Breakdown, []KvBlock, error) {
 	var out Breakdown
-	var blocks []KvBlock
+	var sysBlocks []KvBlock
 	if req.System != nil {
-		blocks = kvAppendTextValue(blocks, "sys", "", req.System, opts)
+		sysBlocks = kvAppendTextValue(sysBlocks, "sys", "", req.System, opts)
 		sum := 0
-		for _, b := range blocks {
+		for _, b := range sysBlocks {
 			sum += b.Tokens
 		}
 		out.System = sum
 	}
-	out.ByMessage = make([]int, len(req.Messages))
-	msgBase := len(blocks)
-	for i, m := range req.Messages {
-		before := len(blocks)
-		blocks = kvAppendChatMessageCount(blocks, m, opts, &out)
-		n := 0
-		for _, b := range blocks[before:] {
-			n += b.Tokens
-		}
-		out.ByMessage[i] = n
-		out.Messages += n
-		_ = msgBase
-	}
-	nTools := 0
+
+	var toolBlocks []KvBlock
+	out.ByTool = make([]int, 0, len(req.Tools))
 	for _, t := range req.Tools {
+		pStr := ""
+		if t.Function.Parameters != nil {
+			pStr = jsonString(t.Function.Parameters)
+		}
+		n, err := countChatToolFast(t, pStr)
+		if err != nil {
+			return out, nil, err
+		}
 		h := kvHashNew()
 		h = kvHashStr(h, "tool")
 		h = kvHashSep(h)
@@ -245,21 +262,44 @@ func kvCountChatRequest(req ChatRequest, opts Options) (Breakdown, []KvBlock, er
 		h = kvHashSep(h)
 		h = kvHashStr(h, t.Function.Description)
 		h = kvHashSep(h)
-		pStr := jsonString(t.Function.Parameters)
 		h = kvHashStr(h, pStr)
-		n, err := countChatToolFast(t, pStr)
-		if err != nil {
-			return out, nil, err
-		}
 		h = kvHashInt(h, n)
-		blocks = append(blocks, KvBlock{Hash: h, Tokens: n})
+		toolBlocks = append(toolBlocks, KvBlock{Hash: h, Tokens: n})
 		out.ByTool = append(out.ByTool, n)
-		nTools += n
+		out.Tools += n
 	}
-	out.Tools = nTools
+
+	out.ByMessage = make([]int, len(req.Messages))
+	var byImg []int
+	var msgBlocks []KvBlock
+	for i, m := range req.Messages {
+		before := len(msgBlocks)
+		prevImgs := out.Images
+		prevCnt := out.ImageCount
+		msgBlocks = kvAppendChatMessageCount(msgBlocks, m, opts, &out)
+		n := 0
+		for _, b := range msgBlocks[before:] {
+			n += b.Tokens
+		}
+		out.ByMessage[i] = n
+		out.Messages += n
+		if out.ImageCount > prevCnt {
+			if byImg == nil {
+				byImg = make([]int, len(req.Messages))
+			}
+			byImg[i] = out.Images - prevImgs
+		}
+	}
+	out.ByMessageImages = byImg
+
 	out.TextTokens = out.System + out.Messages + out.Tools - out.Images
 	out.Total = out.System + out.Messages + out.Tools
 	applySafetyMargin(&out, opts, len(req.Messages), len(req.Tools), out.ImageCount)
+
+	blocks := make([]KvBlock, 0, len(sysBlocks)+len(toolBlocks)+len(msgBlocks))
+	blocks = append(blocks, sysBlocks...)
+	blocks = append(blocks, toolBlocks...)
+	blocks = append(blocks, msgBlocks...)
 	return out, blocks, nil
 }
 
@@ -270,7 +310,11 @@ func kvCountChatRequest(req ChatRequest, opts Options) (Breakdown, []KvBlock, er
 // coexist under one namespace.
 func KvLookup(raw []byte, protocol, namespace string, opts Options) (KvResult, error) {
 	var out KvResult
-	blocks, bd, err := kvLinearize(raw, protocol, opts)
+	canonProto, err := kvNormalizeProtocol(protocol)
+	if err != nil {
+		return out, err
+	}
+	blocks, bd, err := kvLinearize(raw, canonProto, opts)
 	if err != nil {
 		return out, err
 	}
@@ -284,11 +328,11 @@ func KvLookup(raw []byte, protocol, namespace string, opts Options) (KvResult, e
 	}
 
 	now := time.Now().UnixMilli()
-	key := kvKey(protocol, namespace)
 
 	kvMu.Lock()
 	defer kvMu.Unlock()
 
+	key := kvKey(canonProto, namespace)
 	ns := kvStore[key]
 	if ns == nil {
 		ns = &kvNamespace{root: &kvNode{lastAccess: now}}
@@ -307,12 +351,26 @@ func KvLookup(raw []byte, protocol, namespace string, opts Options) (KvResult, e
 	node := ns.root
 	hitBlocks := 0
 	hitTokens := 0
-	var hitPath []*kvNode
+	hitPath := make([]*kvNode, 0, len(blocks)+1)
 	hitPath = append(hitPath, node)
 	missFrom := len(blocks)
 	for i, b := range blocks {
 		next := node.children[b.Hash]
 		if next == nil {
+			missFrom = i
+			break
+		}
+		// Lazy per-node TTL check: prune expired branches instead of
+		// resurrecting stale entries in an otherwise active namespace.
+		if now-next.lastAccess > kvTTLMillis {
+			nn, tt, bb := kvSubtreeCounts(next)
+			delete(node.children, b.Hash)
+			ns.nodeCount -= nn
+			ns.tokenSum -= tt
+			ns.byteSum -= bb
+			kvTotalNodes -= nn
+			kvTotalTokens -= tt
+			kvTotalBytes -= bb
 			missFrom = i
 			break
 		}
@@ -345,15 +403,16 @@ func KvLookup(raw []byte, protocol, namespace string, opts Options) (KvResult, e
 		node = next
 		ns.nodeCount++
 		ns.tokenSum += int64(b.Tokens)
-		ns.byteSum += kvNodeBytes + int64(8)
+		ns.byteSum += kvEntryBytes
 		kvTotalNodes++
 		kvTotalTokens += int64(b.Tokens)
-		kvTotalBytes += kvNodeBytes + 8
+		kvTotalBytes += kvEntryBytes
 	}
 
 	// Split the billable total (content + safety margin) proportionally
 	// to the content prefix ratio, so identical repeats report
 	// cached == total / fresh == 0 and total == cached + fresh holds.
+	// Empty-content requests (contentTotal == 0) never report a cache hit.
 	cached := 0
 	if contentTotal > 0 {
 		cached = int(float64(out.Total)*float64(hitTokens)/float64(contentTotal) + 0.5)
@@ -363,8 +422,6 @@ func KvLookup(raw []byte, protocol, namespace string, opts Options) (KvResult, e
 		if cached > out.Total {
 			cached = out.Total
 		}
-	} else if len(blocks) == 0 {
-		cached = out.Total
 	}
 	fresh := out.Total - cached
 	if fresh < 0 {
@@ -381,7 +438,7 @@ func KvLookup(raw []byte, protocol, namespace string, opts Options) (KvResult, e
 	out.PrefixBlocks = hitBlocks
 
 	kvCalls++
-	if kvCalls%kvSweepEvery == 0 {
+	if kvCalls%kvSweepEvery == 0 || kvTotalBytes > kvMaxBytes {
 		kvSweepLocked(now)
 		kvEvictLocked()
 	}
@@ -476,7 +533,7 @@ func kvSubtreeCounts(n *kvNode) (nodes, tokens, bytes int64) {
 	}
 	nodes = 1
 	tokens = int64(n.tokens)
-	bytes = kvNodeBytes + 8
+	bytes = kvEntryBytes
 	for _, ch := range n.children {
 		nn, tt, bb := kvSubtreeCounts(ch)
 		nodes += nn
@@ -486,28 +543,20 @@ func kvSubtreeCounts(n *kvNode) (nodes, tokens, bytes int64) {
 	return nodes, tokens, bytes
 }
 
-// kvSweepLocked prunes expired subtrees. A parent is always at least
-// as fresh as its children (hits refresh the whole path), so an
-// expired parent implies an expired subtree — prune it whole.
+// kvSweepLocked prunes expired subtrees in-place with zero map allocations.
+// A parent is always at least as fresh as its children (hits refresh the
+// whole path), so an expired parent implies an expired subtree — prune it whole.
 func kvSweepLocked(now int64) {
 	for name, ns := range kvStore {
-		kept := make(map[uint64]*kvNode, len(ns.root.children))
-		for h, ch := range ns.root.children {
-			if now-ch.lastAccess > kvTTLMillis {
-				nn, tt, bb := kvSubtreeCounts(ch)
-				ns.nodeCount -= nn
-				ns.tokenSum -= tt
-				ns.byteSum -= bb
-				kvTotalNodes -= nn
-				kvTotalTokens -= tt
-				kvTotalBytes -= bb
-				continue
-			}
-			kvSweepNode(ch, now, ns)
-			kept[h] = ch
+		if now-ns.lastAccess > kvTTLMillis {
+			kvTotalNodes -= ns.nodeCount
+			kvTotalTokens -= ns.tokenSum
+			kvTotalBytes -= ns.byteSum
+			delete(kvStore, name)
+			continue
 		}
-		ns.root.children = kept
-		if ns.nodeCount <= 0 && len(kept) == 0 {
+		kvSweepNode(ns.root, now, ns)
+		if ns.nodeCount <= 0 && len(ns.root.children) == 0 {
 			delete(kvStore, name)
 		}
 	}
@@ -517,7 +566,6 @@ func kvSweepNode(n *kvNode, now int64, ns *kvNamespace) {
 	if len(n.children) == 0 {
 		return
 	}
-	kept := make(map[uint64]*kvNode, len(n.children))
 	for h, ch := range n.children {
 		if now-ch.lastAccess > kvTTLMillis {
 			nn, tt, bb := kvSubtreeCounts(ch)
@@ -527,12 +575,11 @@ func kvSweepNode(n *kvNode, now int64, ns *kvNamespace) {
 			kvTotalNodes -= nn
 			kvTotalTokens -= tt
 			kvTotalBytes -= bb
+			delete(n.children, h)
 			continue
 		}
 		kvSweepNode(ch, now, ns)
-		kept[h] = ch
 	}
-	n.children = kept
 }
 
 // kvEvictLocked enforces the global memory cap with LRU eviction towards
@@ -544,8 +591,11 @@ func kvTargetBytes() int64 {
 }
 
 func kvEvictLocked() {
+	if kvTotalBytes <= kvMaxBytes {
+		return
+	}
 	targetBytes := kvTargetBytes()
-	for kvTotalBytes > kvMaxBytes && kvTotalBytes > targetBytes {
+	for kvTotalBytes > targetBytes {
 		if len(kvStore) == 0 {
 			break
 		}
@@ -567,67 +617,79 @@ func kvEvictLocked() {
 			}
 			break
 		}
-		// Single namespace overflow: prune oldest leaf branches.
-		for _, ns := range kvStore {
-			if !kvPruneOldestLeaves(ns, 64) {
-				break
+		// Single namespace overflow: prune oldest leaf branches in waves until
+		// total bytes drop to or below targetBytes.
+		progressed := false
+		for name, ns := range kvStore {
+			if kvPruneOldestLeaves(name, ns, targetBytes) {
+				progressed = true
 			}
 		}
-		break
+		if !progressed {
+			break
+		}
 	}
 }
 
-// kvPruneOldestLeaves removes up to maxVictims oldest leaf nodes (one
-// scan per call). Returns false when there is nothing left to prune.
-func kvPruneOldestLeaves(ns *kvNamespace, maxVictims int) bool {
+// kvPruneOldestLeaves collects all current leaves in a single pass, sorts them
+// by lastAccess ascending, and removes oldest leaves until kvTotalBytes <=
+// targetBytes (or this leaf wave is exhausted). Returns true if any node was
+// removed so the caller may run another wave for newly-exposed parent leaves.
+func kvPruneOldestLeaves(name string, ns *kvNamespace, targetBytes int64) bool {
 	type victim struct {
 		parent *kvNode
 		hash   uint64
-		ts     int64
+		node   *kvNode
 	}
-	for v := 0; v < maxVictims; v++ {
-		var best *victim
-		var walk func(n *kvNode, parent *kvNode, h uint64)
-		walk = func(n *kvNode, parent *kvNode, h uint64) {
-			if len(n.children) == 0 {
-				if parent != nil && (best == nil || n.lastAccess < best.ts) {
-					best = &victim{parent: parent, hash: h, ts: n.lastAccess}
-				}
-				return
+	var leaves []victim
+	var walk func(n, parent *kvNode, h uint64)
+	walk = func(n, parent *kvNode, h uint64) {
+		if len(n.children) == 0 {
+			if parent != nil {
+				leaves = append(leaves, victim{parent: parent, hash: h, node: n})
 			}
-			for h, ch := range n.children {
-				walk(ch, n, h)
-			}
+			return
 		}
-		walk(ns.root, nil, 0)
-		if best == nil {
-			return false
+		for chHash, ch := range n.children {
+			walk(ch, n, chHash)
 		}
-		leaf := best.parent.children[best.hash]
+	}
+	walk(ns.root, nil, 0)
+	if len(leaves) == 0 {
+		if ns.nodeCount <= 0 {
+			delete(kvStore, name)
+		}
+		return false
+	}
+	sort.Slice(leaves, func(i, j int) bool {
+		if leaves[i].node.lastAccess != leaves[j].node.lastAccess {
+			return leaves[i].node.lastAccess < leaves[j].node.lastAccess
+		}
+		return leaves[i].hash < leaves[j].hash
+	})
+	removed := false
+	for _, v := range leaves {
+		if kvTotalBytes <= targetBytes {
+			break
+		}
+		leaf := v.parent.children[v.hash]
 		if leaf == nil {
-			return false
+			continue
 		}
-		delete(best.parent.children, best.hash)
+		delete(v.parent.children, v.hash)
 		ns.nodeCount--
 		ns.tokenSum -= int64(leaf.tokens)
-		ns.byteSum -= kvNodeBytes
+		ns.byteSum -= kvEntryBytes
 		kvTotalNodes--
 		kvTotalTokens -= int64(leaf.tokens)
-		kvTotalBytes -= kvNodeBytes
+		kvTotalBytes -= kvEntryBytes
+		removed = true
 		if ns.nodeCount <= 0 {
-			for name, cand := range kvStore {
-				if cand == ns {
-					delete(kvStore, name)
-					break
-				}
-			}
-			return false
-		}
-		if kvTotalBytes <= kvTargetBytes() {
-			return false
+			delete(kvStore, name)
+			return true
 		}
 	}
-	return true
+	return removed
 }
 
 // kvLinearize parses the payload by protocol and flattens it into the
@@ -635,13 +697,16 @@ func kvPruneOldestLeaves(ns *kvNamespace, maxVictims int) bool {
 // carries the safety margin). Block token sums match
 // System+Messages+Tools of the Breakdown.
 func kvLinearize(raw []byte, protocol string, opts Options) ([]KvBlock, Breakdown, error) {
-	switch protocol {
+	canon, err := kvNormalizeProtocol(protocol)
+	if err != nil {
+		return nil, Breakdown{}, err
+	}
+	switch canon {
 	case "anthropic":
 		var req AnthropicRequest
 		if err := json.UnmarshalNoEscape(raw, &req); err != nil {
 			return nil, Breakdown{}, err
 		}
-		// Fused single walk: count + linearize together.
 		bd, blocks, err := kvCountAnthropicRequest(req, opts)
 		if err != nil {
 			return nil, bd, err
@@ -652,7 +717,6 @@ func kvLinearize(raw []byte, protocol string, opts Options) ([]KvBlock, Breakdow
 		if err := json.UnmarshalNoEscape(raw, &req); err != nil {
 			return nil, Breakdown{}, err
 		}
-		// Fused single walk: count + linearize together (not two passes).
 		bd, blocks, err := kvCountChatRequest(req, opts)
 		if err != nil {
 			return nil, bd, err
@@ -663,22 +727,12 @@ func kvLinearize(raw []byte, protocol string, opts Options) ([]KvBlock, Breakdow
 		if err := json.UnmarshalNoEscape(raw, &req); err != nil {
 			return nil, Breakdown{}, err
 		}
-		// Fused single walk: count + linearize together.
 		bd, blocks, err := kvCountResponsesRequest(req, opts)
 		if err != nil {
 			return nil, bd, err
 		}
 		return blocks, bd, nil
 	default:
-		// Small alias tolerance for gateway callers.
-		switch {
-		case protocol == "anthropic-messages" || protocol == "claude":
-			return kvLinearize(raw, "anthropic", opts)
-		case protocol == "chat-completions" || protocol == "openai-chat" || protocol == "openai":
-			return kvLinearize(raw, "chat", opts)
-		case protocol == "openai-responses" || protocol == "response":
-			return kvLinearize(raw, "responses", opts)
-		}
 		return nil, Breakdown{}, errUnknownProtocol(protocol)
 	}
 }
@@ -695,6 +749,14 @@ func kvHashStr(h uint64, s string) uint64 {
 	return h
 }
 
+func kvHashBytes(h uint64, b []byte) uint64 {
+	for _, c := range b {
+		h ^= uint64(c)
+		h *= 1099511628211
+	}
+	return h
+}
+
 func kvHashSep(h uint64) uint64 {
 	h ^= 0xFF
 	h *= 1099511628211
@@ -702,58 +764,79 @@ func kvHashSep(h uint64) uint64 {
 }
 
 func kvHashInt(h uint64, n int) uint64 {
-	var buf [8]byte
 	v := uint64(n)
 	for i := 0; i < 8; i++ {
-		buf[i] = byte(v >> (8 * i))
-	}
-	for _, b := range buf {
-		h ^= uint64(b)
+		h ^= uint64(byte(v >> (8 * i)))
 		h *= 1099511628211
 	}
 	return h
 }
 
+// kvHashSample hashes a bounded O(1) fingerprint (length + head/mid/tail
+// samples) of a large binary/base64 string so megabyte payloads are
+// distinguished reliably without scanning or allocating megabytes.
+func kvHashSample(h uint64, s string) uint64 {
+	n := len(s)
+	h = kvHashInt(h, n)
+	h = kvHashSep(h)
+	if n <= 192 {
+		return kvHashStr(h, s)
+	}
+	h = kvHashStr(h, s[:64])
+	h = kvHashSep(h)
+	mid := n/2 - 32
+	h = kvHashStr(h, s[mid:mid+64])
+	h = kvHashSep(h)
+	return kvHashStr(h, s[n-64:])
+}
+
+func kvHashBytesSample(h uint64, b []byte) uint64 {
+	n := len(b)
+	h = kvHashInt(h, n)
+	h = kvHashSep(h)
+	if n <= 192 {
+		return kvHashBytes(h, b)
+	}
+	h = kvHashBytes(h, b[:64])
+	h = kvHashSep(h)
+	mid := n/2 - 32
+	h = kvHashBytes(h, b[mid:mid+64])
+	h = kvHashSep(h)
+	return kvHashBytes(h, b[n-64:])
+}
+
 // --- Anthropic linearization ---
 
 func kvAnthropicBlocks(req AnthropicRequest, opts Options) []KvBlock {
-	bd, blocks, err := kvCountAnthropicRequest(req, opts)
+	_, blocks, err := kvCountAnthropicRequest(req, opts)
 	if err != nil {
 		return nil
 	}
-	_ = bd
 	return blocks
 }
 
 // kvCountAnthropicRequest counts + linearizes a decoded Anthropic request
-// in ONE walk. Shared by CountAnthropicRequest (drops blocks) and
-// KvLookup (keeps both). Breakdown identical to CountAnthropicRequest
-// (sequential path; the >=32 parallel path is only for struct callers).
+// in ONE walk. Blocks are emitted in real KV prefix order:
+// system -> tools -> messages. Breakdown is identical to CountAnthropicRequest.
 func kvCountAnthropicRequest(req AnthropicRequest, opts Options) (Breakdown, []KvBlock, error) {
 	var out Breakdown
-	var blocks []KvBlock
+	var sysBlocks []KvBlock
 	if req.System != nil {
-		blocks = kvAppendTextValue(blocks, "sys", "", req.System, opts)
+		sysBlocks = kvAppendTextValue(sysBlocks, "sys", "", req.System, opts)
 		sum := 0
-		for _, b := range blocks {
+		for _, b := range sysBlocks {
 			sum += b.Tokens
 		}
 		out.System = sum
 	}
-	out.ByMessage = make([]int, len(req.Messages))
-	for i, m := range req.Messages {
-		before := len(blocks)
-		var n, imgs, imgCount int
-		blocks, n, imgs, imgCount = kvAppendAnthropicMessageCount(blocks, m, opts)
-		out.ByMessage[i] = n
-		out.Messages += n
-		out.Images += imgs
-		out.ImageCount += imgCount
-		_ = before
-	}
+
+	var toolBlocks []KvBlock
 	out.ByTool = make([]int, 0, len(req.Tools))
 	for _, t := range req.Tools {
-		schemaStr := jsonString(t.InputSchema)
+		schemaStr := ""
+		if t.InputSchema != nil {
+			schemaStr = jsonString(t.InputSchema)
+		}
 		n, err := countToolFast(t, schemaStr)
 		if err != nil {
 			return out, nil, err
@@ -767,13 +850,38 @@ func kvCountAnthropicRequest(req AnthropicRequest, opts Options) (Breakdown, []K
 		h = kvHashSep(h)
 		h = kvHashStr(h, schemaStr)
 		h = kvHashInt(h, n)
-		blocks = append(blocks, KvBlock{Hash: h, Tokens: n})
+		toolBlocks = append(toolBlocks, KvBlock{Hash: h, Tokens: n})
 		out.ByTool = append(out.ByTool, n)
 		out.Tools += n
 	}
+
+	out.ByMessage = make([]int, len(req.Messages))
+	var byImg []int
+	var msgBlocks []KvBlock
+	for i, m := range req.Messages {
+		var n, imgs, imgCount int
+		msgBlocks, n, imgs, imgCount = kvAppendAnthropicMessageCount(msgBlocks, m, opts)
+		out.ByMessage[i] = n
+		out.Messages += n
+		out.Images += imgs
+		out.ImageCount += imgCount
+		if imgCount > 0 {
+			if byImg == nil {
+				byImg = make([]int, len(req.Messages))
+			}
+			byImg[i] = imgs
+		}
+	}
+	out.ByMessageImages = byImg
+
 	out.TextTokens = out.System + out.Messages + out.Tools - out.Images
 	out.Total = out.System + out.Messages + out.Tools
 	applySafetyMargin(&out, opts, len(req.Messages), len(req.Tools), out.ImageCount)
+
+	blocks := make([]KvBlock, 0, len(sysBlocks)+len(toolBlocks)+len(msgBlocks))
+	blocks = append(blocks, sysBlocks...)
+	blocks = append(blocks, toolBlocks...)
+	blocks = append(blocks, msgBlocks...)
 	return out, blocks, nil
 }
 
@@ -803,9 +911,8 @@ func countToolFast(t AnthropicTool, schemaStr string) (int, error) {
 	return total, nil
 }
 
-// kvAppendAnthropicMessageCount is the fused version: appends blocks AND
-// returns (blocks, tokens, images, imageBlocks) so the single walk
-// produces a Breakdown identical to countMessage + imageBlocksIn.
+// kvAppendAnthropicMessageCount appends blocks and returns
+// (blocks, tokens, images, imageCount).
 func kvAppendAnthropicMessageCount(out []KvBlock, m AnthropicMessage, opts Options) ([]KvBlock, int, int, int) {
 	role := m.Role
 	switch c := m.Content.(type) {
@@ -860,39 +967,35 @@ func kvAppendAnthropicMessageCount(out []KvBlock, m AnthropicMessage, opts Optio
 	}
 }
 
-
-// kvAppendAnthropicBlockCount is the fused version of countContentBlock +
-// kvAppendAnthropicBlock: appends the block AND returns
-// (blocks, tokens, images, imageBlocks).
 func kvAppendAnthropicBlockCount(out []KvBlock, role string, bm map[string]any, opts Options) ([]KvBlock, int, int, int) {
 	typ, _ := bm["type"].(string)
-	mk := func(kind string, parts ...string) uint64 {
-		h := kvHashNew()
-		h = kvHashStr(h, kind)
-		for _, p := range parts {
-			h = kvHashSep(h)
-			h = kvHashStr(h, p)
-		}
-		return h
-	}
 	switch typ {
 	case "text":
 		s := strField(bm, "text")
 		n, _ := codec.FastCountNoErr(s)
-		h := kvHashInt(mk("text", role, s), n)
+		h := kvHashNew()
+		h = kvHashStr(h, "text")
+		h = kvHashSep(h)
+		h = kvHashStr(h, role)
+		h = kvHashSep(h)
+		h = kvHashStr(h, s)
+		h = kvHashInt(h, n)
 		return append(out, KvBlock{Hash: h, Tokens: n}), n, 0, 0
 	case "image":
-		var it int
-		var canon string
 		if opts.IgnoreImages {
-			it = 0
-			canon = "ignored"
-		} else {
-			it = countImageSource(bm["source"])
-			canon = kvImageCanon(bm["source"], it)
+			h := kvHashNew()
+			h = kvHashStr(h, "image")
+			h = kvHashSep(h)
+			h = kvHashStr(h, role)
+			h = kvHashSep(h)
+			h = kvHashStr(h, "ignored")
+			h = kvHashInt(h, 0)
+			return append(out, KvBlock{Hash: h, Tokens: 0}), 0, 0, 0
 		}
-		h := kvHashInt(mk("image", role, canon), it)
+		it, h := kvCountAndHashImageSource(role, bm["source"])
 		return append(out, KvBlock{Hash: h, Tokens: it}), it, it, 1
+	case "document":
+		return kvAppendAnthropicDocumentCount(out, role, bm, opts)
 	case "tool_use":
 		name := strField(bm, "name")
 		var inputStr string
@@ -922,7 +1025,13 @@ func kvAppendAnthropicBlockCount(out []KvBlock, role string, bm map[string]any, 
 	case "thinking":
 		s := strField(bm, "thinking")
 		n, _ := codec.FastCountNoErr(s)
-		h := kvHashInt(mk("thinking", role, s), n)
+		h := kvHashNew()
+		h = kvHashStr(h, "thinking")
+		h = kvHashSep(h)
+		h = kvHashStr(h, role)
+		h = kvHashSep(h)
+		h = kvHashStr(h, s)
+		h = kvHashInt(h, n)
 		return append(out, KvBlock{Hash: h, Tokens: n}), n, 0, 0
 	case "redacted_thinking":
 		d, _ := bm["data"].(string)
@@ -930,7 +1039,13 @@ func kvAppendAnthropicBlockCount(out []KvBlock, role string, bm map[string]any, 
 		if d != "" {
 			n = EstimateThinkingTokens(d)
 		}
-		h := kvHashInt(mk("redacted", role, d), n)
+		h := kvHashNew()
+		h = kvHashStr(h, "redacted")
+		h = kvHashSep(h)
+		h = kvHashStr(h, role)
+		h = kvHashSep(h)
+		h = kvHashStr(h, d)
+		h = kvHashInt(h, n)
 		return append(out, KvBlock{Hash: h, Tokens: n}), n, 0, 0
 	default:
 		s := jsonString(bm)
@@ -948,9 +1063,86 @@ func kvAppendAnthropicBlockCount(out []KvBlock, role string, bm map[string]any, 
 	}
 }
 
-// kvAppendToolResultCount is the fused version of countToolResult +
-// kvAppendToolResult: appends blocks AND returns
-// (blocks, tokens, images, imageBlocks).
+func kvAppendAnthropicDocumentCount(out []KvBlock, role string, bm map[string]any, opts Options) ([]KvBlock, int, int, int) {
+	title := strField(bm, "title")
+	ctx := strField(bm, "context")
+	metaToks := 0
+	if title != "" {
+		metaToks += codec.FastCount(title)
+	}
+	if ctx != "" {
+		metaToks += codec.FastCount(ctx)
+	}
+	src, ok := bm["source"].(map[string]any)
+	if !ok {
+		h := kvHashNew()
+		h = kvHashStr(h, "document")
+		h = kvHashSep(h)
+		h = kvHashStr(h, role)
+		h = kvHashSep(h)
+		h = kvHashStr(h, title)
+		h = kvHashSep(h)
+		h = kvHashStr(h, ctx)
+		h = kvHashInt(h, metaToks)
+		return append(out, KvBlock{Hash: h, Tokens: metaToks}), metaToks, 0, 0
+	}
+	srcType := strField(src, "type")
+	if srcType == "content" {
+		if metaToks > 0 {
+			h := kvHashNew()
+			h = kvHashStr(h, "docmeta")
+			h = kvHashSep(h)
+			h = kvHashStr(h, role)
+			h = kvHashSep(h)
+			h = kvHashStr(h, title)
+			h = kvHashSep(h)
+			h = kvHashStr(h, ctx)
+			h = kvHashInt(h, metaToks)
+			out = append(out, KvBlock{Hash: h, Tokens: metaToks})
+		}
+		var n, imgs, cnt int
+		out, n, imgs, cnt = kvAppendToolResultCount(out, role+"|document", src["content"], opts)
+		return out, metaToks + n, imgs, cnt
+	}
+	data := strField(src, "data")
+	mediaType := strField(src, "media_type")
+	url := strField(src, "url")
+	docToks := 0
+	switch srcType {
+	case "text":
+		docToks = codec.FastCount(data)
+	case "base64":
+		docToks = estimateBase64DocumentTokens(data, mediaType)
+	case "url":
+		docToks = 0
+	default:
+		if data != "" {
+			docToks = estimateBase64DocumentTokens(data, mediaType)
+		}
+	}
+	total := metaToks + docToks
+	h := kvHashNew()
+	h = kvHashStr(h, "document")
+	h = kvHashSep(h)
+	h = kvHashStr(h, role)
+	h = kvHashSep(h)
+	h = kvHashStr(h, srcType)
+	h = kvHashSep(h)
+	h = kvHashStr(h, mediaType)
+	h = kvHashSep(h)
+	h = kvHashStr(h, title)
+	h = kvHashSep(h)
+	h = kvHashStr(h, ctx)
+	h = kvHashSep(h)
+	if srcType == "url" {
+		h = kvHashStr(h, url)
+	} else {
+		h = kvHashSample(h, data)
+	}
+	h = kvHashInt(h, total)
+	return append(out, KvBlock{Hash: h, Tokens: total}), total, 0, 0
+}
+
 func kvAppendToolResultCount(out []KvBlock, role string, c any, opts Options) ([]KvBlock, int, int, int) {
 	switch t := c.(type) {
 	case nil:
@@ -983,8 +1175,6 @@ func kvAppendToolResultCount(out []KvBlock, role string, c any, opts Options) ([
 				total += n
 				continue
 			}
-			// Nested blocks keep their own identity but stay scoped
-			// under the tool_result position.
 			var n, it, cnt int
 			out, n, it, cnt = kvAppendAnthropicBlockCount(out, role+"|tool_result", bm, opts)
 			total += n
@@ -1005,7 +1195,6 @@ func kvAppendToolResultCount(out []KvBlock, role string, c any, opts Options) ([
 		return append(out, KvBlock{Hash: h, Tokens: n}), n, 0, 0
 	}
 }
-
 
 // kvAppendTextValue flattens system/instruction values with the same
 // token math as countTextValue.
@@ -1081,108 +1270,125 @@ func errUnknownProtocol(protocol string) error {
 	return errors.New("btdby4: unknown kv protocol " + protocol + " (want anthropic|chat|responses)")
 }
 
-// kvB64Dims decodes just enough of a base64 payload to read the image
-// header for identity (no token math here).
-func kvB64Dims(s string) (int, int, bool) {
-	if i := strings.Index(s, ","); i >= 0 {
-		s = s[i+1:]
-	}
-	s = strings.TrimSpace(s)
-	if len(s) > 176 {
-		s = s[:176]
-	}
-	b, err := base64.StdEncoding.DecodeString(s)
-	if err != nil {
-		return 0, 0, false
-	}
-	cfg, _, err := image.DecodeConfig(bytes.NewReader(b))
-	if err != nil {
-		return 0, 0, false
-	}
-	return cfg.Width, cfg.Height, true
-}
-
-// kvImageCanon identifies an image without hashing megabytes:
-// dims when decodable, else length + head/tail sample of the payload.
-func kvImageCanon(src any, tokens int) string {
+// kvCountAndHashImageSource computes visual tokens AND an O(1) collision-resistant
+// KV identity hash in one header decode (never decoding megabytes of pixels and
+// never colliding distinct images that share dimensions + length).
+func kvCountAndHashImageSource(role string, src any) (tokens int, hash uint64) {
+	h := kvHashNew()
+	h = kvHashStr(h, "image")
+	h = kvHashSep(h)
+	h = kvHashStr(h, role)
+	h = kvHashSep(h)
 	sm, ok := src.(map[string]any)
 	if !ok {
-		return "unknown"
+		h = kvHashStr(h, "unknown")
+		return 0, kvHashInt(h, 0)
+	}
+	if b, ok := sm["data"].([]byte); ok && len(b) > 0 {
+		w, ht, decoded := dimsOfBytes(b)
+		if decoded {
+			tokens = CountImageSize(w, ht)
+			h = kvHashStr(h, "bytes")
+			h = kvHashSep(h)
+			h = kvHashInt(h, w)
+			h = kvHashInt(h, ht)
+		} else {
+			h = kvHashStr(h, "bytes_raw")
+		}
+		h = kvHashSep(h)
+		h = kvHashBytesSample(h, b)
+		return tokens, kvHashInt(h, tokens)
 	}
 	if d, ok := sm["data"].(string); ok && d != "" {
-		if w, h, ok := kvB64Dims(d); ok {
-			return "b64dims:" + itoa(w) + "x" + itoa(h) + "#" + itoa(len(d))
+		w, ht, decoded := dimsOfBase64(d)
+		if decoded {
+			tokens = CountImageSize(w, ht)
+			h = kvHashStr(h, "b64dims")
+			h = kvHashSep(h)
+			h = kvHashInt(h, w)
+			h = kvHashInt(h, ht)
+		} else {
+			h = kvHashStr(h, "b64")
 		}
-		head := d
-		if len(head) > 512 {
-			head = head[:512]
-		}
-		tail := ""
-		if len(d) > 512 {
-			tail = d[len(d)-128:]
-		}
-		return "b64:" + itoa(len(d)) + ":" + head + ":" + tail
+		h = kvHashSep(h)
+		h = kvHashSample(h, d)
+		return tokens, kvHashInt(h, tokens)
 	}
 	if u, ok := sm["url"].(string); ok && u != "" {
-		return "url:" + u
+		return kvCountAndHashImageURL(role, u)
 	}
-	return "empty#" + itoa(tokens)
+	h = kvHashStr(h, "empty")
+	return 0, kvHashInt(h, 0)
 }
 
-func itoa(n int) string {
-	if n == 0 {
-		return "0"
+func kvCountAndHashImageURL(role, url string) (tokens int, hash uint64) {
+	h := kvHashNew()
+	h = kvHashStr(h, "image")
+	h = kvHashSep(h)
+	if role != "" {
+		h = kvHashStr(h, role)
+		h = kvHashSep(h)
 	}
-	neg := false
-	if n < 0 {
-		neg = true
-		n = -n
+	if url == "" {
+		h = kvHashStr(h, "empty")
+		return 0, kvHashInt(h, 0)
 	}
-	var buf [20]byte
-	i := len(buf)
-	for n > 0 {
-		i--
-		buf[i] = byte('0' + n%10)
-		n /= 10
+	if idx := strings.Index(url, ";base64,"); idx >= 0 {
+		payload := url[idx+8:]
+		w, ht, decoded := dimsOfBase64(payload)
+		if decoded {
+			tokens = CountImageSize(w, ht)
+			h = kvHashStr(h, "b64dims")
+			h = kvHashSep(h)
+			h = kvHashInt(h, w)
+			h = kvHashInt(h, ht)
+		} else {
+			h = kvHashStr(h, "b64")
+		}
+		h = kvHashSep(h)
+		h = kvHashSample(h, payload)
+		return tokens, kvHashInt(h, tokens)
 	}
-	if neg {
-		i--
-		buf[i] = '-'
-	}
-	return string(buf[i:])
+	tokens = estimateImageURLTokens()
+	h = kvHashStr(h, "url:")
+	h = kvHashStr(h, url)
+	return tokens, kvHashInt(h, tokens)
 }
 
 // --- Chat linearization ---
-// NOTE: chat hot path is fused in kvCountChatRequest (single walk).
-// kvChatBlocks stays for tests/debug only.
 
 func kvChatBlocks(req ChatRequest, opts Options) []KvBlock {
-	var out []KvBlock
-	out = kvAppendTextValue(out, "sys", "", req.System, opts)
-	for _, t := range req.Tools {
+	_, blocks, err := kvCountChatRequest(req, opts)
+	if err != nil {
+		return nil
+	}
+	return blocks
+}
+
+func kvAppendChatMessageCount(out []KvBlock, m ChatMessage, opts Options, acc *Breakdown) []KvBlock {
+	role := m.Role
+	if m.ReasoningContent != "" {
+		n, _ := codec.FastCountNoErr(m.ReasoningContent)
 		h := kvHashNew()
-		h = kvHashStr(h, "tool")
+		h = kvHashStr(h, "reasoning")
 		h = kvHashSep(h)
-		h = kvHashStr(h, t.Function.Name)
+		h = kvHashStr(h, role)
 		h = kvHashSep(h)
-		h = kvHashStr(h, t.Function.Description)
-		h = kvHashSep(h)
-		h = kvHashStr(h, jsonString(t.Function.Parameters))
-		n, _ := countChatTool(t)
+		h = kvHashStr(h, m.ReasoningContent)
 		h = kvHashInt(h, n)
 		out = append(out, KvBlock{Hash: h, Tokens: n})
 	}
-	for _, m := range req.Messages {
-		out = kvAppendChatMessageCount(out, m, opts, &Breakdown{})
+	if m.Refusal != "" {
+		n, _ := codec.FastCountNoErr(m.Refusal)
+		h := kvHashNew()
+		h = kvHashStr(h, "refusal")
+		h = kvHashSep(h)
+		h = kvHashStr(h, role)
+		h = kvHashSep(h)
+		h = kvHashStr(h, m.Refusal)
+		h = kvHashInt(h, n)
+		out = append(out, KvBlock{Hash: h, Tokens: n})
 	}
-	return out
-}
-
-// kvAppendChatMessageCount is kvAppendChatMessage + image accounting in one
-// pass: it also accumulates out.Images / out.ImageCount so the fused walk
-// produces a Breakdown identical to countChatMessage/chatImagesIn.
-func kvAppendChatMessageCount(out []KvBlock, m ChatMessage, opts Options, acc *Breakdown) []KvBlock {
-	role := m.Role
 	if m.ToolCallID != "" {
 		switch c := m.Content.(type) {
 		case nil:
@@ -1199,6 +1405,26 @@ func kvAppendChatMessageCount(out []KvBlock, m ChatMessage, opts Options, acc *B
 			h = kvHashStr(h, c)
 			h = kvHashInt(h, n)
 			return append(out, KvBlock{Hash: h, Tokens: n})
+		case []any:
+			scopedRole := role + "|toolmsg|" + m.ToolCallID
+			for _, b := range c {
+				bm, ok := b.(map[string]any)
+				if !ok {
+					s := jsonString(b)
+					n, _ := codec.FastCountNoErr(s)
+					h := kvHashNew()
+					h = kvHashStr(h, "part")
+					h = kvHashSep(h)
+					h = kvHashStr(h, scopedRole)
+					h = kvHashSep(h)
+					h = kvHashStr(h, s)
+					h = kvHashInt(h, n)
+					out = append(out, KvBlock{Hash: h, Tokens: n})
+					continue
+				}
+				out = kvAppendChatPartCount(out, scopedRole, bm, opts, acc)
+			}
+			return out
 		default:
 			s := jsonString(c)
 			n, _ := codec.FastCountNoErr(s)
@@ -1290,11 +1516,39 @@ func kvAppendChatMessageCount(out []KvBlock, m ChatMessage, opts Options, acc *B
 func kvAppendChatPartCount(out []KvBlock, role string, bm map[string]any, opts Options, acc *Breakdown) []KvBlock {
 	typ, _ := bm["type"].(string)
 	switch typ {
-	case "text", "reasoning_content":
+	case "text":
 		s := strField(bm, "text")
 		n, _ := codec.FastCountNoErr(s)
 		h := kvHashNew()
 		h = kvHashStr(h, "text")
+		h = kvHashSep(h)
+		h = kvHashStr(h, role)
+		h = kvHashSep(h)
+		h = kvHashStr(h, s)
+		h = kvHashInt(h, n)
+		return append(out, KvBlock{Hash: h, Tokens: n})
+	case "reasoning_content":
+		s := strField(bm, "text")
+		if s == "" {
+			s = strField(bm, "reasoning_content")
+		}
+		n, _ := codec.FastCountNoErr(s)
+		h := kvHashNew()
+		h = kvHashStr(h, "reasoning")
+		h = kvHashSep(h)
+		h = kvHashStr(h, role)
+		h = kvHashSep(h)
+		h = kvHashStr(h, s)
+		h = kvHashInt(h, n)
+		return append(out, KvBlock{Hash: h, Tokens: n})
+	case "refusal":
+		s := strField(bm, "refusal")
+		if s == "" {
+			s = strField(bm, "text")
+		}
+		n, _ := codec.FastCountNoErr(s)
+		h := kvHashNew()
+		h = kvHashStr(h, "refusal")
 		h = kvHashSep(h)
 		h = kvHashStr(h, role)
 		h = kvHashSep(h)
@@ -1318,38 +1572,47 @@ func kvAppendChatPartCount(out []KvBlock, role string, bm map[string]any, opts O
 		} else {
 			url, _ = bm["url"].(string)
 		}
-		it := countChatImageURL(url)
+		it, h := kvCountAndHashImageURL(role, url)
 		acc.Images += it
 		acc.ImageCount++
+		return append(out, KvBlock{Hash: h, Tokens: it})
+	case "file":
+		src := bm
+		if inner, ok := bm["file"].(map[string]any); ok {
+			src = inner
+		}
+		name := strField(src, "filename")
+		fd := strField(src, "file_data")
+		n := countChatFile(bm)
 		h := kvHashNew()
-		h = kvHashStr(h, "image")
+		h = kvHashStr(h, "file")
 		h = kvHashSep(h)
 		h = kvHashStr(h, role)
 		h = kvHashSep(h)
-		h = kvHashStr(h, kvURLCanon(url))
-		h = kvHashInt(h, it)
-		return append(out, KvBlock{Hash: h, Tokens: it})
+		h = kvHashStr(h, name)
+		h = kvHashSep(h)
+		h = kvHashSample(h, fd)
+		h = kvHashInt(h, n)
+		return append(out, KvBlock{Hash: h, Tokens: n})
 	case "input_audio":
 		var data string
 		if inner, ok := bm["input_audio"].(map[string]any); ok {
 			data, _ = inner["data"].(string)
 		}
 		var n int
-		var canon string
-		if data != "" {
-			n, _ = codec.FastCountNoErr(data)
-			canon = data
-		} else {
-			s := jsonString(bm)
-			n, _ = codec.FastCountNoErr(s)
-			canon = s
-		}
 		h := kvHashNew()
 		h = kvHashStr(h, "audio")
 		h = kvHashSep(h)
 		h = kvHashStr(h, role)
 		h = kvHashSep(h)
-		h = kvHashStr(h, canon)
+		if data != "" {
+			n = estimateBase64AudioTokens(data)
+			h = kvHashSample(h, data)
+		} else {
+			s := jsonString(bm)
+			n, _ = codec.FastCountNoErr(s)
+			h = kvHashStr(h, s)
+		}
 		h = kvHashInt(h, n)
 		return append(out, KvBlock{Hash: h, Tokens: n})
 	default:
@@ -1368,33 +1631,8 @@ func kvAppendChatPartCount(out []KvBlock, role string, bm map[string]any, opts O
 	}
 }
 
-func kvURLCanon(url string) string {
-	if url == "" {
-		return "empty"
-	}
-	if idx := indexOf(url, ";base64,"); idx >= 0 {
-		payload := url[idx+8:]
-		if w, h, ok := kvB64Dims(payload); ok {
-			return "b64dims:" + itoa(w) + "x" + itoa(h) + "#" + itoa(len(payload))
-		}
-		head := payload
-		if len(head) > 512 {
-			head = head[:512]
-		}
-		tail := ""
-		if len(payload) > 512 {
-			tail = payload[len(payload)-128:]
-		}
-		return "b64:" + itoa(len(payload)) + ":" + head + ":" + tail
-	}
-	return "url:" + url
-}
+// --- Responses linearization ---
 
-// kvResponsesBlocks flattens in real KV order: instructions, tools,
-// then input. NOTE: the request shape lists tools last, but they sit
-// before input in the KV prefix — order matters for hit fidelity.
-// The fused counter below produces the same sequence; this stays for
-// tests/debug only.
 func kvResponsesBlocks(req ResponsesRequest, opts Options) []KvBlock {
 	_, blocks, err := kvCountResponsesRequest(req, opts)
 	if err != nil {
@@ -1404,14 +1642,14 @@ func kvResponsesBlocks(req ResponsesRequest, opts Options) []KvBlock {
 }
 
 // kvCountResponsesRequest counts + linearizes a decoded Responses request
-// in ONE walk. Shared by CountResponsesRequest (drops blocks) and
-// KvLookup (keeps both). Breakdown identical to CountResponsesRequest.
+// in ONE walk. Blocks are emitted in real KV prefix order:
+// instructions -> tools -> input. Breakdown is identical to CountResponsesRequest.
 func kvCountResponsesRequest(req ResponsesRequest, opts Options) (Breakdown, []KvBlock, error) {
 	var out Breakdown
 	var think thinkingAccumulator
 	var sys []KvBlock
 	if req.Instructions != nil {
-		sys = kvAppendResponsesTextCount(sys, "sys", req.Instructions, opts)
+		sys = kvAppendResponsesText(sys, "sys", req.Instructions, opts)
 		sum := 0
 		for _, b := range sys {
 			sum += b.Tokens
@@ -1422,7 +1660,10 @@ func kvCountResponsesRequest(req ResponsesRequest, opts Options) (Breakdown, []K
 	var toolsTotal int
 	out.ByTool = make([]int, 0, len(req.Tools))
 	for _, t := range req.Tools {
-		paramStr := jsonString(t.Parameters)
+		paramStr := ""
+		if t.Parameters != nil {
+			paramStr = jsonString(t.Parameters)
+		}
 		n, err := countResponsesToolFast(t, paramStr)
 		if err != nil {
 			return out, nil, err
@@ -1446,7 +1687,7 @@ func kvCountResponsesRequest(req ResponsesRequest, opts Options) (Breakdown, []K
 	items, ok := req.Input.([]any)
 	if !ok {
 		if req.Input != nil {
-			input = kvAppendResponsesTextCount(input, "in", req.Input, opts)
+			input = kvAppendResponsesText(input, "in", req.Input, opts)
 			sum := 0
 			for _, b := range input {
 				sum += b.Tokens
@@ -1455,10 +1696,12 @@ func kvCountResponsesRequest(req ResponsesRequest, opts Options) (Breakdown, []K
 			out.ByMessage = []int{sum}
 		}
 		out.Tools = toolsTotal
-		applyThinking(&out, req, opts, &think)
+		applyThinking(&out, req, &think, nil)
 		return finishResponsesFused(&out, req, opts, sys, tools, input)
 	}
 	out.ByMessage = make([]int, len(items))
+	var byImg []int
+	firstEncIdx := -1
 	for i, raw := range items {
 		it, ok := raw.(map[string]any)
 		if !ok {
@@ -1474,22 +1717,32 @@ func kvCountResponsesRequest(req ResponsesRequest, opts Options) (Breakdown, []K
 			out.Messages += n
 			continue
 		}
-		var n, imgs, cnt int
-		input, n, imgs, cnt = kvAppendResponsesItemCount(input, it, opts, &think)
+		var n, imgs, cnt, encIdx int
+		input, n, imgs, cnt, encIdx = kvAppendResponsesItemCount(input, it, opts, &think)
+		if encIdx >= 0 && firstEncIdx < 0 {
+			firstEncIdx = encIdx
+		}
 		out.ByMessage[i] = n
 		out.Messages += n
 		out.Images += imgs
 		out.ImageCount += cnt
+		if cnt > 0 {
+			if byImg == nil {
+				byImg = make([]int, len(items))
+			}
+			byImg[i] = imgs
+		}
 	}
+	out.ByMessageImages = byImg
 	out.Tools = toolsTotal
-	applyThinking(&out, req, opts, &think)
+	var firstEncBlock *KvBlock
+	if firstEncIdx >= 0 && firstEncIdx < len(input) {
+		firstEncBlock = &input[firstEncIdx]
+	}
+	applyThinking(&out, req, &think, firstEncBlock)
 	return finishResponsesFused(&out, req, opts, sys, tools, input)
 }
 
-// finishResponsesFused assembles sys+tools+input order (real KV order)
-// and applies the shared tool/image accounting of finishResponses.
-// NOTE: the margin uses len(ByMessage) like the count path, so totals
-// match CountResponsesRequest exactly.
 func finishResponsesFused(out *Breakdown, req ResponsesRequest, opts Options, sys, tools, input []KvBlock) (Breakdown, []KvBlock, error) {
 	out.TextTokens = out.System + out.Messages + out.Tools - out.Images
 	out.Total = out.System + out.Messages + out.Tools
@@ -1501,11 +1754,9 @@ func finishResponsesFused(out *Breakdown, req ResponsesRequest, opts Options, sy
 	return *out, blocks, nil
 }
 
-// countResponsesToolFast counts a tool given its pre-marshaled params
-// string (avoids marshaling twice when the KV path needs it for hashing).
 func countResponsesToolFast(t ResponsesTool, paramStr string) (int, error) {
 	if t.Type != "function" {
-		return codec.FastCountNoErr(paramStrFull(t, paramStr))
+		return codec.FastCountNoErr(jsonString(t))
 	}
 	total := 0
 	n, err := codec.FastCountNoErr(t.Name)
@@ -1530,23 +1781,7 @@ func countResponsesToolFast(t ResponsesTool, paramStr string) (int, error) {
 	return total, nil
 }
 
-// paramStrFull returns the full-tool JSON for non-function tools
-// (paramStr only holds Parameters, so re-marshal the whole tool).
-func paramStrFull(t ResponsesTool, _ string) string {
-	return jsonString(t)
-}
-
-// kvResponsesBlocksLegacy is superseded by kvCountResponsesRequest.
-
-// kvAppendResponsesTextCount is kvAppendResponsesText (same token math as
-// countResponsesText, block-by-block). Counting and hashing already happen
-// together here, so the fused path reuses it directly.
-func kvAppendResponsesTextCount(out []KvBlock, kind string, v any, opts Options) []KvBlock {
-	return kvAppendResponsesText(out, kind, v, opts)
-}
-
 func kvAppendResponsesText(out []KvBlock, kind string, v any, opts Options) []KvBlock {
-	// Same math as countResponsesText, but block-by-block.
 	switch t := v.(type) {
 	case nil:
 		return out
@@ -1586,36 +1821,62 @@ func kvAppendResponsesText(out []KvBlock, kind string, v any, opts Options) []Kv
 	}
 }
 
-// kvAppendResponsesItemCount is the fused version of countResponsesItemAcc +
-// kvAppendResponsesItem: appends blocks AND returns
-// (blocks, tokens, images, imgCount). The thinking accumulator is
-// threaded through for encrypted reasoning, like the count path.
-func kvAppendResponsesItemCount(out []KvBlock, it map[string]any, opts Options, acc *thinkingAccumulator) ([]KvBlock, int, int, int) {
+func kvAppendResponsesItemCount(out []KvBlock, it map[string]any, opts Options, acc *thinkingAccumulator) ([]KvBlock, int, int, int, int) {
+	if isResponsesMessageItem(it) {
+		role := strField(it, "role")
+		switch c := it["content"].(type) {
+		case nil:
+			return out, 0, 0, 0, -1
+		case string:
+			n, _ := codec.FastCountNoErr(c)
+			h := kvHashNew()
+			h = kvHashStr(h, "msg")
+			h = kvHashSep(h)
+			h = kvHashStr(h, role)
+			h = kvHashSep(h)
+			h = kvHashStr(h, c)
+			h = kvHashInt(h, n)
+			return append(out, KvBlock{Hash: h, Tokens: n}), n, 0, 0, -1
+		case []any:
+			total, imgToks, imgCount := 0, 0, 0
+			for _, raw := range c {
+				p, ok := raw.(map[string]any)
+				if !ok {
+					s := jsonString(raw)
+					n, _ := codec.FastCountNoErr(s)
+					h := kvHashNew()
+					h = kvHashStr(h, "msgpart")
+					h = kvHashSep(h)
+					h = kvHashStr(h, role)
+					h = kvHashSep(h)
+					h = kvHashStr(h, s)
+					h = kvHashInt(h, n)
+					out = append(out, KvBlock{Hash: h, Tokens: n})
+					total += n
+					continue
+				}
+				var n, it2, cnt int
+				out, n, it2, cnt = kvAppendResponsesPartCount(out, role, p, opts)
+				total += n
+				imgToks += it2
+				imgCount += cnt
+			}
+			return out, total, imgToks, imgCount, -1
+		default:
+			s := jsonString(c)
+			n, _ := codec.FastCountNoErr(s)
+			h := kvHashNew()
+			h = kvHashStr(h, "msg")
+			h = kvHashSep(h)
+			h = kvHashStr(h, role)
+			h = kvHashSep(h)
+			h = kvHashStr(h, s)
+			h = kvHashInt(h, n)
+			return append(out, KvBlock{Hash: h, Tokens: n}), n, 0, 0, -1
+		}
+	}
 	typ, _ := it["type"].(string)
 	switch typ {
-	case "message":
-		total, imgToks, imgCount := 0, 0, 0
-		for _, raw := range asAnyArr(it["content"]) {
-			p, ok := raw.(map[string]any)
-			if !ok {
-				s := jsonString(raw)
-				n, _ := codec.FastCountNoErr(s)
-				h := kvHashNew()
-				h = kvHashStr(h, "msgpart")
-				h = kvHashSep(h)
-				h = kvHashStr(h, s)
-				h = kvHashInt(h, n)
-				out = append(out, KvBlock{Hash: h, Tokens: n})
-				total += n
-				continue
-			}
-			var n, it2, c int
-			out, n, it2, c = kvAppendResponsesPartCount(out, p, opts)
-			total += n
-			imgToks += it2
-			imgCount += c
-		}
-		return out, total, imgToks, imgCount
 	case "function_call":
 		name := strField(it, "name")
 		args := strField(it, "arguments")
@@ -1629,24 +1890,82 @@ func kvAppendResponsesItemCount(out []KvBlock, it map[string]any, opts Options, 
 		h = kvHashSep(h)
 		h = kvHashStr(h, args)
 		h = kvHashInt(h, n)
-		return append(out, KvBlock{Hash: h, Tokens: n}), n, 0, 0
+		return append(out, KvBlock{Hash: h, Tokens: n}), n, 0, 0, -1
 	case "function_call_output":
-		s := callOutputString(it["output"])
-		n, _ := codec.FastCountNoErr(s)
-		h := kvHashNew()
-		h = kvHashStr(h, "function_call_output")
-		h = kvHashSep(h)
-		h = kvHashStr(h, s)
-		h = kvHashInt(h, n)
-		return append(out, KvBlock{Hash: h, Tokens: n}), n, 0, 0
+		callID := strField(it, "call_id")
+		switch o := it["output"].(type) {
+		case nil:
+			return out, 0, 0, 0, -1
+		case string:
+			n, _ := codec.FastCountNoErr(o)
+			h := kvHashNew()
+			h = kvHashStr(h, "function_call_output")
+			h = kvHashSep(h)
+			h = kvHashStr(h, callID)
+			h = kvHashSep(h)
+			h = kvHashStr(h, o)
+			h = kvHashInt(h, n)
+			return append(out, KvBlock{Hash: h, Tokens: n}), n, 0, 0, -1
+		case []any:
+			total, imgToks, imgCount := 0, 0, 0
+			scope := "fn_out|" + callID
+			for _, raw := range o {
+				p, ok := raw.(map[string]any)
+				if !ok {
+					s := jsonString(raw)
+					n, _ := codec.FastCountNoErr(s)
+					h := kvHashNew()
+					h = kvHashStr(h, "fn_out_part")
+					h = kvHashSep(h)
+					h = kvHashStr(h, scope)
+					h = kvHashSep(h)
+					h = kvHashStr(h, s)
+					h = kvHashInt(h, n)
+					out = append(out, KvBlock{Hash: h, Tokens: n})
+					total += n
+					continue
+				}
+				var n, it2, cnt int
+				out, n, it2, cnt = kvAppendResponsesPartCount(out, scope, p, opts)
+				total += n
+				imgToks += it2
+				imgCount += cnt
+			}
+			return out, total, imgToks, imgCount, -1
+		default:
+			s := jsonString(o)
+			n, _ := codec.FastCountNoErr(s)
+			h := kvHashNew()
+			h = kvHashStr(h, "function_call_output")
+			h = kvHashSep(h)
+			h = kvHashStr(h, callID)
+			h = kvHashSep(h)
+			h = kvHashStr(h, s)
+			h = kvHashInt(h, n)
+			return append(out, KvBlock{Hash: h, Tokens: n}), n, 0, 0, -1
+		}
 	case "reasoning":
-		total, imgToks, imgCount := 0, 0, 0
+		total := 0
+		encIdx := -1
 		for _, raw := range asAnyArr(it["summary"]) {
 			if p, ok := raw.(map[string]any); ok {
 				s := strField(p, "text")
 				n, _ := codec.FastCountNoErr(s)
 				h := kvHashNew()
 				h = kvHashStr(h, "summary")
+				h = kvHashSep(h)
+				h = kvHashStr(h, s)
+				h = kvHashInt(h, n)
+				out = append(out, KvBlock{Hash: h, Tokens: n})
+				total += n
+			}
+		}
+		for _, raw := range asAnyArr(it["content"]) {
+			if p, ok := raw.(map[string]any); ok {
+				s := strField(p, "text")
+				n, _ := codec.FastCountNoErr(s)
+				h := kvHashNew()
+				h = kvHashStr(h, "reasoning_content")
 				h = kvHashSep(h)
 				h = kvHashStr(h, s)
 				h = kvHashInt(h, n)
@@ -1663,11 +1982,12 @@ func kvAppendResponsesItemCount(out []KvBlock, it map[string]any, opts Options, 
 			h = kvHashStr(h, "encrypted")
 			h = kvHashSep(h)
 			h = kvHashStr(h, enc)
-				h = kvHashInt(h, th)
+			h = kvHashInt(h, th)
+			encIdx = len(out)
 			out = append(out, KvBlock{Hash: h, Tokens: th})
 			total += th
 		}
-		return out, total, imgToks, imgCount
+		return out, total, 0, 0, encIdx
 	default:
 		s := jsonString(it)
 		n, _ := codec.FastCountNoErr(s)
@@ -1678,14 +1998,11 @@ func kvAppendResponsesItemCount(out []KvBlock, it map[string]any, opts Options, 
 		h = kvHashSep(h)
 		h = kvHashStr(h, s)
 		h = kvHashInt(h, n)
-		return append(out, KvBlock{Hash: h, Tokens: n}), n, 0, 0
+		return append(out, KvBlock{Hash: h, Tokens: n}), n, 0, 0, -1
 	}
 }
 
-// kvAppendResponsesPartCount is the fused version of countResponsesPart +
-// kvAppendResponsesPart: appends the block AND returns
-// (blocks, tokens, images, imgCount).
-func kvAppendResponsesPartCount(out []KvBlock, part map[string]any, opts Options) ([]KvBlock, int, int, int) {
+func kvAppendResponsesPartCount(out []KvBlock, scope string, part map[string]any, opts Options) ([]KvBlock, int, int, int) {
 	pt, _ := part["type"].(string)
 	switch pt {
 	case "input_text", "output_text", "text", "reasoning_text", "reasoning_content", "summary_text":
@@ -1694,7 +2011,23 @@ func kvAppendResponsesPartCount(out []KvBlock, part map[string]any, opts Options
 		h := kvHashNew()
 		h = kvHashStr(h, "text")
 		h = kvHashSep(h)
+		h = kvHashStr(h, scope)
+		h = kvHashSep(h)
 		h = kvHashStr(h, pt)
+		h = kvHashSep(h)
+		h = kvHashStr(h, s)
+		h = kvHashInt(h, n)
+		return append(out, KvBlock{Hash: h, Tokens: n}), n, 0, 0
+	case "refusal":
+		s := strField(part, "refusal")
+		if s == "" {
+			s = strField(part, "text")
+		}
+		n, _ := codec.FastCountNoErr(s)
+		h := kvHashNew()
+		h = kvHashStr(h, "refusal")
+		h = kvHashSep(h)
+		h = kvHashStr(h, scope)
 		h = kvHashSep(h)
 		h = kvHashStr(h, s)
 		h = kvHashInt(h, n)
@@ -1704,27 +2037,42 @@ func kvAppendResponsesPartCount(out []KvBlock, part map[string]any, opts Options
 			h := kvHashNew()
 			h = kvHashStr(h, "image")
 			h = kvHashSep(h)
+			h = kvHashStr(h, scope)
+			h = kvHashSep(h)
 			h = kvHashStr(h, "ignored")
 			h = kvHashInt(h, 0)
 			return append(out, KvBlock{Hash: h, Tokens: 0}), 0, 0, 0
 		}
-		var url string
-		url, _ = part["image_url"].(string)
-		if url == "" {
-			url, _ = part["file_id"].(string)
-		}
-		it := countChatImageURL(url)
-		h := kvHashNew()
-		h = kvHashStr(h, "image")
-		h = kvHashSep(h)
-		h = kvHashStr(h, kvURLCanon(url))
-		h = kvHashInt(h, it)
+		url := extractResponsesImageURL(part)
+		it, h := kvCountAndHashImageURL(scope, url)
 		return append(out, KvBlock{Hash: h, Tokens: it}), it, it, 1
+	case "input_file":
+		name := strField(part, "filename")
+		fd := strField(part, "file_data")
+		n := 0
+		if name != "" {
+			n += codec.FastCount(name)
+		}
+		if fd != "" {
+			n += estimateBase64DocumentTokens(fd, "")
+		}
+		h := kvHashNew()
+		h = kvHashStr(h, "input_file")
+		h = kvHashSep(h)
+		h = kvHashStr(h, scope)
+		h = kvHashSep(h)
+		h = kvHashStr(h, name)
+		h = kvHashSep(h)
+		h = kvHashSample(h, fd)
+		h = kvHashInt(h, n)
+		return append(out, KvBlock{Hash: h, Tokens: n}), n, 0, 0
 	default:
 		s := jsonString(part)
 		n, _ := codec.FastCountNoErr(s)
 		h := kvHashNew()
 		h = kvHashStr(h, "part")
+		h = kvHashSep(h)
+		h = kvHashStr(h, scope)
 		h = kvHashSep(h)
 		h = kvHashStr(h, pt)
 		h = kvHashSep(h)

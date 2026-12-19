@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+      - name: Go vet
+        run: go vet ./...
+      - name: Go test (race)
+        run: go test -race -count=1 ./...
+      - name: Go vet (js/wasm)
+        env:
+          GOOS: js
+          GOARCH: wasm
+          CGO_ENABLED: "0"
+        run: go vet ./wasm
+
+  wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: oven-sh/setup-bun@v2
+      - name: Build WASM & JS bundle
+        working-directory: wasm
+        run: npm run build
+      - name: Verify no static Node imports in bundled index.js
+        working-directory: wasm
+        run: |
+          if grep -E '^import .*node:|createRequire' index.js; then
+            echo "Found static Node-only import in universal wasm/index.js"
+            exit 1
+          fi
+      - name: Run WASM tests (Bun)
+        working-directory: wasm
+        run: bun test.ts
+      - name: Run Go vs WASM parity test
+        run: go test -v -count=1 -run TestGoWasmParity .

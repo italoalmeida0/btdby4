@@ -4,8 +4,14 @@ export interface Breakdown {
   tools: number;
   images: number;
   by_message?: number[];
+  /** Per-message visual token counts (present only when images exist). */
+  by_message_images?: number[];
   by_tool?: number[];
   text_tokens: number;
+  /** Total safety margin added to `total` (0 when `tight: true`). */
+  safety_margin?: number;
+  /** Image portion of `safety_margin` (0 when `tight: true` or `ignoreImages: true`). */
+  image_margin?: number;
   total: number;
   image_count: number;
 }
@@ -18,7 +24,14 @@ export interface BlockBreakdown {
 }
 
 export interface Options {
+  /**
+   * Disables the built-in provider framing safety margin and returns the
+   * closest point estimate. Default (false) keeps the safety margin.
+   */
   tight?: boolean;
+  /**
+   * If true, counts images as zero tokens.
+   */
   ignoreImages?: boolean;
 }
 
@@ -72,7 +85,7 @@ export interface BTDby4Instance {
   // --- Image Helpers ---
   countImageSize(width: number, height: number): number;
   countImageBase64(base64Str: string): number;
-  countImageBytes(bytes: Uint8Array | ArrayBuffer): number;
+  countImageBytes(bytes: Uint8Array | ArrayBuffer | ArrayBufferView): number;
 
   // --- OpenAI Chat Completions ---
   countChatRequest(request: string, options?: Options): Breakdown;
@@ -98,12 +111,15 @@ export interface BTDby4Instance {
   // --- KV-Cache provider (prefix simulation) ---
   kvCache(request: string, protocol: KvProtocol, namespace: string, options?: Options): KvResult;
   kvStats(): KvStats;
+  kvConfig(): KvConfig;
   kvInit(options?: KvInitOptions): KvConfig;
   kvClear(namespace?: string): void;
+  kvClearProtocol(protocol: KvProtocol, namespace: string): void;
 }
 
 export type WasmSource = BufferSource | Response | URL | string;
 
 export function initBTDby4(wasmSource?: WasmSource): Promise<BTDby4Instance>;
+export function isBTDby4Initialized(): boolean;
 export function getBTDby4(): BTDby4Instance;
 export default initBTDby4;

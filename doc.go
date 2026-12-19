@@ -30,9 +30,11 @@
 // Token totals stay in stats for observability only.
 //
 // Text is counted with the real BPE merge table; images follow the
-// standard 28px-tile visual-token model. Pass Options{IgnoreImages: true}
-// to count images as zero. Encrypted thinking (redacted_thinking,
-// encrypted_content, thought_signature — whatever the provider or model
-// hides inside any protocol) is detected and estimated automatically by
+// standard 28px-tile visual-token model (PNG, JPEG, GIF, WebP, BMP).
+// Pass Options{IgnoreImages: true} to count images as zero, or inspect
+// Breakdown.ImageTotal() / TotalWithoutImages() / ByMessageImages from a
+// single pass. Encrypted thinking (redacted_thinking, encrypted_content,
+// thought_signature — whatever the provider or model hides inside any
+// protocol) is detected and estimated automatically by
 // EstimateThinkingTokens; there is nothing to configure.
 package btdby4

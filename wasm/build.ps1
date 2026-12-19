@@ -7,10 +7,13 @@ $env:GOOS = "js"
 $env:GOARCH = "wasm"
 $env:CGO_ENABLED = "0"
 
-go build -ldflags="-s -w" -o "$dir\btdby4.wasm" .
+go build -trimpath -ldflags="-s -w" -o "$dir\btdby4.wasm" .
 
 $goroot = go env GOROOT
 $wasmExec = Join-Path $goroot "lib\wasm\wasm_exec.js"
+if (-not (Test-Path $wasmExec)) {
+    $wasmExec = Join-Path $goroot "misc\wasm\wasm_exec.js"
+}
 if (Test-Path $wasmExec) {
     Copy-Item $wasmExec "$dir\wasm_exec.js" -Force
     Write-Host "==> Copied wasm_exec.js from Go SDK."

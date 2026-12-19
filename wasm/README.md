@@ -113,14 +113,16 @@ const breakdown = btdby4.countChatRequest(rawRequestBody);
 console.log(breakdown);
 /* Output:
 {
-  total: 68,
-  textTokens: 68,
   system: 11,
   messages: 23,
   tools: 34,
   images: 0,
-  byMessage: [ 11, 12 ],
-  byTool: [ 34 ]
+  by_message: [ 11, 12 ],
+  by_tool: [ 34 ],
+  text_tokens: 68,
+  safety_margin: 569,
+  total: 637,
+  image_count: 0
 }
 */
 
@@ -208,16 +210,16 @@ console.log(`Active Nodes: ${stats.nodes}, Memory Used: ${(stats.bytes / 1024 / 
 
 ## 🖼️ Image Tokens & Multimodal Calculations
 
-Handles images following provider visual tile specs (1568px fit, 28px tiles):
+Handles images following provider visual tile specs (1568px fit, 28px tiles) across PNG, JPEG, GIF, WebP, and BMP:
 
 ```typescript
 // From dimensions:
-const tokensFromDimensions = btdby4.countImageSize(1920, 1080); // 1,600 tiles
+const tokensFromDimensions = btdby4.countImageSize(1920, 1080); // 1,560 tiles
 
-// From Base64 data:
+// From Base64 data (header-only streaming decode, zero full-image allocation):
 const tokensFromBase64 = btdby4.countImageBase64("iVBORw0KGgoAAAANSUhEUgAA...");
 
-// From Uint8Array buffer:
+// From Uint8Array / ArrayBuffer / DataView:
 const tokensFromBuffer = btdby4.countImageBytes(imageBytes);
 ```
 
@@ -237,26 +239,34 @@ const thinkingTokens = btdby4.estimateThinkingTokens("gAAAAABl-...");
 
 | Category | Function | Signature | Description |
 | :--- | :--- | :--- | :--- |
-| **Lifecycle** | `initBTDby4` | `(wasmSource?: string \| URL \| Response \| Buffer): Promise<BTDby4Instance>` | Initializes WASM runtime |
+| **Lifecycle** | `initBTDby4` | `(wasmSource?: string \| URL \| Response \| BufferSource): Promise<BTDby4Instance>` | Initializes WASM runtime |
+| | `isBTDby4Initialized` | `(): boolean` | Returns whether WASM init completed |
 | | `getBTDby4` | `(): BTDby4Instance` | Synchronous getter after boot |
 | **Text** | `countText` | `(text: string): number` | Raw BPE token counter |
 | **Images** | `countImageSize` | `(width: number, height: number): number` | Visual tiles from dimensions |
-| | `countImageBase64` | `(base64: string): number` | Visual tiles from base64 |
-| | `countImageBytes` | `(bytes: Uint8Array): number` | Visual tiles from image buffer |
+| | `countImageBase64` | `(base64: string): number` | Visual tiles from base64 (PNG/JPEG/GIF/WebP/BMP) |
+| | `countImageBytes` | `(bytes: Uint8Array \| ArrayBuffer \| ArrayBufferView): number` | Visual tiles from image buffer |
 | **OpenAI Chat** | `countChatRequest` | `(rawJson: string, options?: Options): Breakdown` | Full request breakdown |
 | | `countChatTotal` | `(rawJson: string, options?: Options): number` | Quick total token count |
 | | `countChatMessage` | `(rawJson: string, options?: Options): BlockBreakdown` | Single message tokens |
+| | `countChatPart` | `(rawJson: string, options?: Options): BlockBreakdown` | Single content part tokens |
 | | `countChatTool` | `(rawJson: string): number` | Single tool definition |
 | **Anthropic** | `countAnthropicRequest` | `(rawJson: string, options?: Options): Breakdown` | Full request breakdown |
 | | `countAnthropicTotal` | `(rawJson: string, options?: Options): number` | Quick total token count |
 | | `countAnthropicMessage`| `(rawJson: string, options?: Options): BlockBreakdown` | Single message tokens |
 | | `countAnthropicBlock` | `(rawJson: string, options?: Options): BlockBreakdown` | Single content block |
+| | `countAnthropicTool` | `(rawJson: string): number` | Single tool definition |
 | **OpenAI Responses**| `countResponsesRequest`| `(rawJson: string, options?: Options): Breakdown` | Full Responses API request |
 | | `countResponsesTotal` | `(rawJson: string, options?: Options): number` | Quick total token count |
+| | `countResponsesItem` | `(rawJson: string, options?: Options): BlockBreakdown` | Single input item |
+| | `countResponsesPart` | `(rawJson: string, options?: Options): BlockBreakdown` | Single content part |
+| | `countResponsesTool` | `(rawJson: string): number` | Single tool definition |
 | **KV Cache** | `kvInit` | `(options?: { ttlSeconds?: number, maxMB?: number, separateProtocol?: boolean }): KvConfig` | Configures prefix simulator |
-| | `kvCache` | `(rawJson: string, protocol: Protocol, namespace: string, options?: Options): KvResult` | Simulates prefix cache hit/miss |
+| | `kvConfig` | `(): KvConfig` | Inspect effective KV config |
+| | `kvCache` | `(rawJson: string, protocol: KvProtocol, namespace: string, options?: Options): KvResult` | Simulates prefix cache hit/miss |
 | | `kvStats` | `(): KvStats` | Global cache telemetry |
 | | `kvClear` | `(namespace?: string): void` | Invalidate cache entries |
+| | `kvClearProtocol` | `(protocol: KvProtocol, namespace: string): void` | Invalidate one protocol scope |
 
 ---
 

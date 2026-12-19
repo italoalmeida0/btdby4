@@ -149,12 +149,16 @@ take raw bytes):
 | Tool    | `CountAnthropicTool`    | `CountChatTool`   | `CountResponsesTool`    |
 
 Supported content: Anthropic `text` / `thinking` (visible) / `image`
-(base64, URL, data-URL) / `tool_use` / `tool_result` / `redacted_thinking`;
-Chat `text` / `reasoning_content` (visible thinking) / `image_url` /
-`input_audio` (+ `tool_calls`); Responses `message` (`input_text`,
-`output_text`, `reasoning_text`, `input_image`), `function_call`,
-`function_call_output`, `reasoning` (summary + `encrypted_content`). Images use the standard 28px-tile
-visual-token model (1568px fit). Encrypted thinking (`redacted_thinking`,
+(base64, raw bytes, URL, data-URL) / `document` (text, content, base64 PDF) /
+`tool_use` / `tool_result` / `redacted_thinking`;
+Chat `text` / `reasoning_content` (top-level or part) / `refusal` / `image_url` /
+`file` / `input_audio` (+ `tool_calls` and multimodal `tool` messages);
+Responses `message` (explicit `type: "message"` or `EasyInputMessage` without
+`type`, string or part arrays: `input_text`, `output_text`, `reasoning_text`,
+`refusal`, `input_image`, `input_file`), `function_call`,
+`function_call_output` (string or multimodal array), `reasoning` (summary +
+content + `encrypted_content`). Images use the standard 28px-tile
+visual-token model (1568px fit, PNG/JPEG/GIF/WebP/BMP). Encrypted thinking (`redacted_thinking`,
 `encrypted_content`, `thought_signature` — any provider, any model, any
 protocol) is detected and estimated automatically; there is nothing to
 configure.
@@ -268,8 +272,8 @@ fmt.Println(ib.Tokens) // name + arguments
 | Function | Signature | Description |
 |---|---|---|
 | `CountImageSize` | `CountImageSize(width, height int) int` | Visual tokens for W×H (1568px fit, 28px tiles). |
-| `CountImageBytes` | `CountImageBytes(b []byte) int` | Decode (PNG/JPEG/GIF) then count; `0` if undecodable. |
-| `CountImageBase64` | `CountImageBase64(s string) int` | Strip optional `data:` prefix, base64-decode, then count; `0` on error. |
+| `CountImageBytes` | `CountImageBytes(b []byte) int` | Decode header (PNG/JPEG/GIF/WebP/BMP) then count; `0` if undecodable. |
+| `CountImageBase64` | `CountImageBase64(s string) int` | Strip optional `data:` prefix, stream-decode header, then count; `0` on error. |
 
 ```go
 btdby4.CountImageSize(1024, 768) // tiles after fit
@@ -278,9 +282,14 @@ btdby4.CountImageSize(1024, 768) // tiles after fit
 ### Result types
 
 `Breakdown` (requests) — `System`, `Messages`, `Tools`, `Images`
-(image-token subtotal), `ByMessage []int`, `ByTool []int`,
-`TextTokens` (`System + Messages + Tools - Images`), `Total`
-(`System + Messages + Tools`), `ImageCount` (number of image blocks).
+(image-token subtotal), `ByMessage []int`, `ByMessageImages []int`
+(per-message image tokens, populated when images are present), `ByTool []int`,
+`TextTokens` (`System + Messages + Tools - Images`), `SafetyMargin`,
+`ImageMargin`, `Total` (`System + Messages + Tools + SafetyMargin`),
+`ImageCount` (number of counted image blocks). Helper methods:
+`Breakdown.ImageTotal()` (`Images + ImageMargin`) and
+`Breakdown.TotalWithoutImages()` (`Total - Images - ImageMargin`) compute the
+image-vs-non-image split in O(1) without a second pass.
 
 `BlockBreakdown` (single message/item/part) — `Tokens`, `Images`,
 `TextTokens` (`Tokens - Images`), `ImageCount`.
@@ -371,7 +380,7 @@ const btdby4 = await initBTDby4();
 
 // Direct OpenAI Chat Completions JSON token breakdown:
 const breakdown = btdby4.countChatRequest(rawJsonString);
-console.log(breakdown.total, breakdown.byMessage);
+console.log(breakdown.total, breakdown.by_message);
 
 // Real-time KV cache simulation:
 const kv = btdby4.kvCache(rawJsonString, "chat", "provider|model|user-1");
@@ -386,8 +395,8 @@ For complete TypeScript / JavaScript documentation, benchmarks, and edge deploym
 go get github.com/italoalmeida0/btdby4
 ```
 
-Requires Go 1.18+. One dependency (goccy/go-json, pure Go). Builds on
-windows/linux/darwin × amd64/arm64.
+Requires Go 1.26+. One dependency (goccy/go-json, pure Go). Builds on
+windows/linux/darwin × amd64/arm64 and `js/wasm`.
 
 ## How it works
 

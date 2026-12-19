@@ -7,8 +7,14 @@ export interface Breakdown {
   tools: number;
   images: number;
   by_message?: number[];
+  /** Per-message visual token counts (present only when images exist). */
+  by_message_images?: number[];
   by_tool?: number[];
   text_tokens: number;
+  /** Total safety margin added to `total` (0 when `tight: true`). */
+  safety_margin?: number;
+  /** Image portion of `safety_margin` (0 when `tight: true` or `ignoreImages: true`). */
+  image_margin?: number;
   total: number;
   image_count: number;
 }
@@ -82,7 +88,7 @@ export interface BTDby4Instance {
   // --- Image Helpers ---
   countImageSize(width: number, height: number): number;
   countImageBase64(base64Str: string): number;
-  countImageBytes(bytes: Uint8Array | ArrayBuffer): number;
+  countImageBytes(bytes: Uint8Array | ArrayBuffer | ArrayBufferView): number;
 
   // --- OpenAI Chat Completions ---
   countChatRequest(request: string, options?: Options): Breakdown;
@@ -108,14 +114,37 @@ export interface BTDby4Instance {
   // --- KV-Cache provider (prefix simulation) ---
   kvCache(request: string, protocol: KvProtocol, namespace: string, options?: Options): KvResult;
   kvStats(): KvStats;
+  kvConfig(): KvConfig;
   kvInit(options?: KvInitOptions): KvConfig;
   kvClear(namespace?: string): void;
+  kvClearProtocol(protocol: KvProtocol, namespace: string): void;
 }
 
 let cachedInstance: BTDby4Instance | null = null;
 let initPromise: Promise<BTDby4Instance> | null = null;
 
 export type WasmSource = BufferSource | Response | URL | string;
+
+function isServerRuntime(): boolean {
+  const proc = (globalThis as Record<string, unknown>).process as
+    | { versions?: { node?: string; bun?: string } }
+    | undefined;
+  return !!(proc && proc.versions && (proc.versions.node || proc.versions.bun));
+}
+
+async function readLocalFile(target: string | URL): Promise<Uint8Array<ArrayBuffer>> {
+  const fsMod = "node:fs";
+  const { readFileSync } = (await import(fsMod)) as { readFileSync: (p: string | URL) => Uint8Array<ArrayBuffer> };
+  return readFileSync(target);
+}
+
+async function fetchWasmBytes(url: string | URL): Promise<ArrayBuffer> {
+  const res = await fetch(url);
+  if (!res.ok) {
+    throw new Error(`Failed to fetch btdby4.wasm from ${url.toString()} (${res.status} ${res.statusText})`);
+  }
+  return res.arrayBuffer();
+}
 
 /**
  * Initializes the universal WebAssembly BTDby4 estimator.
@@ -134,44 +163,53 @@ export async function initBTDby4(wasmSource?: WasmSource): Promise<BTDby4Instanc
     let bytes: BufferSource;
 
     if (!wasmSource) {
-      if (typeof process !== "undefined" && process.versions && (process.versions.node || (process.versions as any).bun)) {
-        const { readFileSync } = await import("fs");
+      if (isServerRuntime()) {
         const wasmUrl = new URL("btdby4.wasm", import.meta.url);
-        bytes = readFileSync(wasmUrl);
+        bytes = await readLocalFile(wasmUrl);
       } else if (typeof fetch !== "undefined") {
-        const res = await fetch("btdby4.wasm");
-        bytes = await res.arrayBuffer();
+        bytes = await fetchWasmBytes("btdby4.wasm");
       } else {
-        throw new Error("Cannot automatically resolve btdby4.wasm in this environment. Please pass wasmSource to initBTDby4().");
+        throw new Error(
+          "Cannot automatically resolve btdby4.wasm in this environment. Please pass wasmSource to initBTDby4().",
+        );
       }
     } else if (wasmSource instanceof ArrayBuffer || ArrayBuffer.isView(wasmSource)) {
       bytes = wasmSource;
     } else if (typeof Response !== "undefined" && wasmSource instanceof Response) {
+      if (!wasmSource.ok) {
+        throw new Error(`Failed to load btdby4.wasm from Response (${wasmSource.status} ${wasmSource.statusText})`);
+      }
       bytes = await wasmSource.arrayBuffer();
-    } else if (typeof wasmSource === "string" || wasmSource instanceof URL) {
-      const urlStr = wasmSource.toString();
-      if (typeof process !== "undefined" && process.versions && (process.versions.node || (process.versions as any).bun) && !urlStr.startsWith("http://") && !urlStr.startsWith("https://")) {
-        const { readFileSync } = await import("fs");
-        bytes = readFileSync(urlStr);
+    } else if (wasmSource instanceof URL) {
+      if (isServerRuntime() && wasmSource.protocol === "file:") {
+        bytes = await readLocalFile(wasmSource);
       } else {
-        const res = await fetch(urlStr);
-        bytes = await res.arrayBuffer();
+        bytes = await fetchWasmBytes(wasmSource);
+      }
+    } else if (typeof wasmSource === "string") {
+      if (isServerRuntime() && !wasmSource.startsWith("http://") && !wasmSource.startsWith("https://")) {
+        bytes = await readLocalFile(wasmSource.startsWith("file://") ? new URL(wasmSource) : wasmSource);
+      } else {
+        bytes = await fetchWasmBytes(wasmSource);
       }
     } else {
       throw new Error("Unsupported wasmSource type passed to initBTDby4()");
     }
 
     // 2. Instantiate Go WASM
-    const GoClass = (globalThis as any).Go;
+    const GoClass = (globalThis as Record<string, unknown>).Go as (new () => {
+      importObject: WebAssembly.Imports;
+      run(instance: WebAssembly.Instance): Promise<void>;
+    }) | undefined;
     if (!GoClass) {
       throw new Error("Go WebAssembly runtime (wasm_exec.js) not found in global scope.");
     }
 
     const go = new GoClass();
     const wasmModule = await WebAssembly.instantiate(bytes, go.importObject);
-    go.run(wasmModule.instance);
+    void go.run(wasmModule.instance);
 
-    const wasm = (globalThis as any).__btdby4_wasm_instance;
+    const wasm = (globalThis as Record<string, any>).__btdby4_wasm_instance;
     if (!wasm) {
       throw new Error("Failed to initialize Go WebAssembly BTDby4 instance.");
     }
@@ -201,9 +239,18 @@ export async function initBTDby4(wasmSource?: WasmSource): Promise<BTDby4Instanc
         return wasm.countImageBase64(base64Str);
       },
 
-      countImageBytes(bytes: Uint8Array | ArrayBuffer): number {
-        const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-        return wasm.countImageBytes(u8);
+      countImageBytes(input: Uint8Array | ArrayBuffer | ArrayBufferView): number {
+        if (input instanceof ArrayBuffer) {
+          return wasm.countImageBytes(new Uint8Array(input));
+        }
+        if (ArrayBuffer.isView(input)) {
+          const u8 =
+            input instanceof Uint8Array && input.constructor === Uint8Array
+              ? input
+              : new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+          return wasm.countImageBytes(u8);
+        }
+        return 0;
       },
 
       countChatRequest(request: string, options?: Options): Breakdown {
@@ -303,6 +350,11 @@ export async function initBTDby4(wasmSource?: WasmSource): Promise<BTDby4Instanc
         return parseResult<KvStats>(res);
       },
 
+      kvConfig(): KvConfig {
+        const res = wasm.kvConfigJSON();
+        return parseResult<KvConfig>(res);
+      },
+
       kvInit(options?: KvInitOptions): KvConfig {
         const res = wasm.kvInit(options?.ttlSeconds ?? 0, options?.maxMB ?? 0, options?.separateProtocol ?? true);
         return parseResult<KvConfig>(res);
@@ -311,13 +363,27 @@ export async function initBTDby4(wasmSource?: WasmSource): Promise<BTDby4Instanc
       kvClear(namespace?: string): void {
         wasm.kvClear(namespace ?? "");
       },
+
+      kvClearProtocol(protocol: KvProtocol, namespace: string): void {
+        wasm.kvClearProtocol(protocol, namespace);
+      },
     };
 
     cachedInstance = instance;
     return instance;
-  })();
+  })().catch((err) => {
+    initPromise = null;
+    throw err;
+  });
 
   return initPromise;
+}
+
+/**
+ * Returns true if initBTDby4() has completed and getBTDby4() is ready to call.
+ */
+export function isBTDby4Initialized(): boolean {
+  return cachedInstance !== null;
 }
 
 /**

@@ -1,15 +1,16 @@
 package btdby4
 
 import (
-	json "github.com/goccy/go-json"
 	"runtime"
 	"sync"
+
+	json "github.com/goccy/go-json"
 
 	"github.com/italoalmeida0/btdby4/codec"
 )
 
 type AnthropicRequest struct {
-	System   any               `json:"system,omitempty"`
+	System   any                `json:"system,omitempty"`
 	Messages []AnthropicMessage `json:"messages"`
 	Tools    []AnthropicTool    `json:"tools,omitempty"`
 }
@@ -26,15 +27,36 @@ type AnthropicTool struct {
 }
 
 type Breakdown struct {
-	System     int   `json:"system"`
-	Messages   int   `json:"messages"`
-	Tools      int   `json:"tools"`
-	Images     int   `json:"images"`
-	ByMessage  []int `json:"by_message,omitempty"`
-	ByTool     []int `json:"by_tool,omitempty"`
-	TextTokens int   `json:"text_tokens"`
-	Total      int   `json:"total"`
-	ImageCount int   `json:"image_count"`
+	System          int   `json:"system"`
+	Messages        int   `json:"messages"`
+	Tools           int   `json:"tools"`
+	Images          int   `json:"images"`
+	ByMessage       []int `json:"by_message,omitempty"`
+	ByMessageImages []int `json:"by_message_images,omitempty"`
+	ByTool          []int `json:"by_tool,omitempty"`
+	TextTokens      int   `json:"text_tokens"`
+	SafetyMargin    int   `json:"safety_margin,omitempty"`
+	ImageMargin     int   `json:"image_margin,omitempty"`
+	Total           int   `json:"total"`
+	ImageCount      int   `json:"image_count"`
+}
+
+// ImageTotal returns the total token contribution of images in Total,
+// including both visual tile tokens (Images) and the image portion of
+// the safety margin (ImageMargin). Matches bd.Total - noImg.Total in O(1)
+// without a second counting pass with Options{IgnoreImages: true}.
+func (b Breakdown) ImageTotal() int {
+	return b.Images + b.ImageMargin
+}
+
+// TotalWithoutImages returns what Total would be with Options{IgnoreImages: true}
+// (same Tight setting), computed in O(1) without recounting.
+func (b Breakdown) TotalWithoutImages() int {
+	n := b.Total - b.Images - b.ImageMargin
+	if n < 0 {
+		return 0
+	}
+	return n
 }
 
 type BlockBreakdown struct {
@@ -57,19 +79,33 @@ func CountAnthropicRequest(req AnthropicRequest, opts Options) (Breakdown, error
 	}
 
 	out.ByMessage = make([]int, len(req.Messages))
-	if len(req.Messages) >= 32 {
-		countMessagesParallel(req.Messages, opts, out.ByMessage, &out.Messages, &out.Images, &out.ImageCount)
+	if len(req.Messages) >= 32 && runtime.GOMAXPROCS(0) > 1 {
+		byImg := make([]int, len(req.Messages))
+		if err := countMessagesParallel(req.Messages, opts, out.ByMessage, byImg, &out.Messages, &out.Images, &out.ImageCount); err != nil {
+			return out, err
+		}
+		if out.ImageCount > 0 {
+			out.ByMessageImages = byImg
+		}
 	} else {
+		var byImg []int
 		for i, m := range req.Messages {
-			n, imgs, err := countMessage(m, opts)
+			n, imgs, cnt, err := countMessage(m, opts)
 			if err != nil {
 				return out, err
 			}
 			out.ByMessage[i] = n
 			out.Messages += n
 			out.Images += imgs
-			out.ImageCount += imageBlocksIn(m.Content)
+			out.ImageCount += cnt
+			if cnt > 0 {
+				if byImg == nil {
+					byImg = make([]int, len(req.Messages))
+				}
+				byImg[i] = imgs
+			}
 		}
+		out.ByMessageImages = byImg
 	}
 
 	out.ByTool = make([]int, 0, len(req.Tools))
@@ -88,16 +124,20 @@ func CountAnthropicRequest(req AnthropicRequest, opts Options) (Breakdown, error
 	return out, nil
 }
 
-func countMessagesParallel(msgs []AnthropicMessage, opts Options, byMsg []int, totalMsgs, totalImgs, totalImgCount *int) {
+func countMessagesParallel(msgs []AnthropicMessage, opts Options, byMsg, byImg []int, totalMsgs, totalImgs, totalImgCount *int) error {
 	var wg sync.WaitGroup
-	workers := runtime.NumCPU()
+	workers := runtime.GOMAXPROCS(0)
 	if workers > len(msgs) {
 		workers = len(msgs)
+	}
+	if workers < 1 {
+		workers = 1
 	}
 	chunk := (len(msgs) + workers - 1) / workers
 	msgSums := make([]int, workers)
 	imgSums := make([]int, workers)
 	cntSums := make([]int, workers)
+	errs := make([]error, workers)
 	for w := 0; w < workers; w++ {
 		start := w * chunk
 		end := start + chunk
@@ -112,14 +152,16 @@ func countMessagesParallel(msgs []AnthropicMessage, opts Options, byMsg []int, t
 			defer wg.Done()
 			ms, is, cs := 0, 0, 0
 			for i := start; i < end; i++ {
-				n, imgs, err := countMessage(msgs[i], opts)
+				n, imgs, cnt, err := countMessage(msgs[i], opts)
 				if err != nil {
-					continue
+					errs[w] = err
+					return
 				}
 				byMsg[i] = n
+				byImg[i] = imgs
 				ms += n
 				is += imgs
-				cs += imageBlocksIn(msgs[i].Content)
+				cs += cnt
 			}
 			msgSums[w] = ms
 			imgSums[w] = is
@@ -127,36 +169,39 @@ func countMessagesParallel(msgs []AnthropicMessage, opts Options, byMsg []int, t
 		}(w, start, end)
 	}
 	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
 	for w := range msgSums {
 		*totalMsgs += msgSums[w]
 		*totalImgs += imgSums[w]
 		*totalImgCount += cntSums[w]
 	}
+	return nil
 }
 
 // CountAnthropicRequestJSON counts a full request from raw JSON.
-// The request is decoded once and then counted + linearized in a
-// single walk (kvCountAnthropicRequest) shared with the KV cache path.
 func CountAnthropicRequestJSON(raw []byte, opts Options) (Breakdown, error) {
 	var req AnthropicRequest
 	if err := json.UnmarshalNoEscape(raw, &req); err != nil {
 		return Breakdown{}, err
 	}
-	bd, _, err := kvCountAnthropicRequest(req, opts)
-	return bd, err
+	return CountAnthropicRequest(req, opts)
 }
 
 // CountAnthropicBlock counts a single content block.
 func CountAnthropicBlock(block map[string]any, opts Options) (BlockBreakdown, error) {
 	var out BlockBreakdown
-	tokens, images, err := countContentBlock(block, opts)
+	tokens, images, cnt, err := countContentBlock(block, opts)
 	if err != nil {
 		return out, err
 	}
 	out.Tokens = tokens
 	out.Images = images
 	out.TextTokens = tokens - images
-	out.ImageCount = imageBlocksInBlock(block)
+	out.ImageCount = cnt
 	return out, nil
 }
 
@@ -172,14 +217,14 @@ func CountAnthropicBlockJSON(raw []byte, opts Options) (BlockBreakdown, error) {
 // CountAnthropicMessage counts a single message.
 func CountAnthropicMessage(msg AnthropicMessage, opts Options) (BlockBreakdown, error) {
 	var out BlockBreakdown
-	tokens, images, err := countMessage(msg, opts)
+	tokens, images, cnt, err := countMessage(msg, opts)
 	if err != nil {
 		return out, err
 	}
 	out.Tokens = tokens
 	out.Images = images
 	out.TextTokens = tokens - images
-	out.ImageCount = imageBlocksIn(msg.Content)
+	out.ImageCount = cnt
 	return out, nil
 }
 
@@ -206,113 +251,153 @@ func CountAnthropicToolJSON(raw []byte) (int, error) {
 	return countTool(tool)
 }
 
-func countMessage(m AnthropicMessage, opts Options) (tokens, images int, err error) {
+func countMessage(m AnthropicMessage, opts Options) (tokens, images, imgCount int, err error) {
 	switch c := m.Content.(type) {
 	case nil:
-		return 0, 0, nil
+		return 0, 0, 0, nil
 	case string:
 		n, err := codec.FastCountNoErr(c)
-		return n, 0, err
+		return n, 0, 0, err
 	case []any:
-		total := 0
-		imgToks := 0
+		total, imgToks, imgCnt := 0, 0, 0
 		for _, b := range c {
 			bm, ok := b.(map[string]any)
 			if !ok {
 				n, err := codec.FastCountNoErr(jsonString(b))
 				if err != nil {
-					return 0, 0, err
+					return 0, 0, 0, err
 				}
 				total += n
 				continue
 			}
-			n, it, err := countContentBlock(bm, opts)
+			n, it, cnt, err := countContentBlock(bm, opts)
 			if err != nil {
-				return 0, 0, err
+				return 0, 0, 0, err
 			}
 			total += n
 			imgToks += it
+			imgCnt += cnt
 		}
-		return total, imgToks, nil
+		return total, imgToks, imgCnt, nil
 	default:
 		n, err := codec.FastCountNoErr(jsonString(c))
-		return n, 0, err
+		return n, 0, 0, err
 	}
 }
 
-func countContentBlock(bm map[string]any, opts Options) (tokens, images int, err error) {
+func countContentBlock(bm map[string]any, opts Options) (tokens, images, imgCount int, err error) {
 	typ, _ := bm["type"].(string)
 	switch typ {
 	case "text":
 		n, err := codec.FastCountNoErr(strField(bm, "text"))
-		return n, 0, err
+		return n, 0, 0, err
 	case "image":
 		if opts.IgnoreImages {
-			return 0, 0, nil
+			return 0, 0, 0, nil
 		}
 		it := countImageSource(bm["source"])
-		return it, it, nil
+		return it, it, 1, nil
+	case "document":
+		return countAnthropicDocument(bm, opts)
 	case "tool_use":
 		total := 0
 		n, err := codec.FastCountNoErr(strField(bm, "name"))
 		if err != nil {
-			return 0, 0, err
+			return 0, 0, 0, err
 		}
 		total += n
 		if in, ok := bm["input"]; ok {
 			n, err := codec.FastCountNoErr(jsonString(in))
 			if err != nil {
-				return 0, 0, err
+				return 0, 0, 0, err
 			}
 			total += n
 		}
-		return total, 0, nil
+		return total, 0, 0, nil
 	case "tool_result":
 		return countToolResult(bm["content"], opts)
 	case "thinking":
 		n, err := codec.FastCountNoErr(strField(bm, "thinking"))
-		return n, 0, err
+		return n, 0, 0, err
 	case "redacted_thinking":
 		if d, ok := bm["data"].(string); ok && d != "" {
-			return EstimateThinkingTokens(d), 0, nil
+			return EstimateThinkingTokens(d), 0, 0, nil
 		}
-		return 0, 0, nil
+		return 0, 0, 0, nil
 	default:
 		n, err := codec.FastCountNoErr(jsonString(bm))
-		return n, 0, err
+		return n, 0, 0, err
 	}
 }
 
-func countToolResult(c any, opts Options) (tokens, images int, err error) {
+func countAnthropicDocument(bm map[string]any, opts Options) (tokens, images, imgCount int, err error) {
+	total := 0
+	if title := strField(bm, "title"); title != "" {
+		total += codec.FastCount(title)
+	}
+	if ctx := strField(bm, "context"); ctx != "" {
+		total += codec.FastCount(ctx)
+	}
+	src, ok := bm["source"].(map[string]any)
+	if !ok {
+		return total, 0, 0, nil
+	}
+	srcType := strField(src, "type")
+	switch srcType {
+	case "text":
+		total += codec.FastCount(strField(src, "data"))
+		return total, 0, 0, nil
+	case "content":
+		n, imgs, cnt, err := countToolResult(src["content"], opts)
+		if err != nil {
+			return 0, 0, 0, err
+		}
+		return total + n, imgs, cnt, nil
+	case "base64":
+		total += estimateBase64DocumentTokens(strField(src, "data"), strField(src, "media_type"))
+		return total, 0, 0, nil
+	case "url":
+		return total, 0, 0, nil
+	default:
+		if d := strField(src, "data"); d != "" {
+			total += estimateBase64DocumentTokens(d, strField(src, "media_type"))
+			return total, 0, 0, nil
+		}
+		return total, 0, 0, nil
+	}
+}
+
+func countToolResult(c any, opts Options) (tokens, images, imgCount int, err error) {
 	switch t := c.(type) {
 	case nil:
-		return 0, 0, nil
+		return 0, 0, 0, nil
 	case string:
 		n, err := codec.FastCountNoErr(t)
-		return n, 0, err
+		return n, 0, 0, err
 	case []any:
-		total, imgToks := 0, 0
+		total, imgToks, imgCnt := 0, 0, 0
 		for _, b := range t {
 			bm, ok := b.(map[string]any)
 			if !ok {
 				n, err := codec.FastCountNoErr(jsonString(b))
 				if err != nil {
-					return 0, 0, err
+					return 0, 0, 0, err
 				}
 				total += n
 				continue
 			}
-			n, it, err := countContentBlock(bm, opts)
+			n, it, cnt, err := countContentBlock(bm, opts)
 			if err != nil {
-				return 0, 0, err
+				return 0, 0, 0, err
 			}
 			total += n
 			imgToks += it
+			imgCnt += cnt
 		}
-		return total, imgToks, nil
+		return total, imgToks, imgCnt, nil
 	default:
 		n, err := codec.FastCountNoErr(jsonString(c))
-		return n, 0, err
+		return n, 0, 0, err
 	}
 }
 
@@ -342,6 +427,8 @@ func countTool(t AnthropicTool) (int, error) {
 
 func countTextValue(v any) (int, error) {
 	switch t := v.(type) {
+	case nil:
+		return 0, nil
 	case string:
 		return codec.FastCountNoErr(t)
 	case []any:
@@ -363,6 +450,11 @@ func countTextValue(v any) (int, error) {
 		}
 		return total, nil
 	default:
+		if m, ok := v.(map[string]any); ok {
+			if s, ok := m["text"].(string); ok {
+				return codec.FastCountNoErr(s)
+			}
+		}
 		return codec.FastCountNoErr(jsonString(v))
 	}
 }
@@ -371,6 +463,9 @@ func countImageSource(src any) int {
 	sm, ok := src.(map[string]any)
 	if !ok {
 		return 0
+	}
+	if b, ok := sm["data"].([]byte); ok && len(b) > 0 {
+		return CountImageBytes(b)
 	}
 	if d, ok := sm["data"].(string); ok && d != "" {
 		return CountImageBase64(d)
@@ -381,49 +476,7 @@ func countImageSource(src any) int {
 	return 0
 }
 
-func imageBlocksIn(content any) int {
-	n := 0
-	if arr, ok := content.([]any); ok {
-		for _, b := range arr {
-			if bm, ok := b.(map[string]any); ok {
-				if bm["type"] == "image" {
-					n++
-				} else if bm["type"] == "tool_result" {
-					n += imageBlocksInBlock(bm)
-				}
-			}
-		}
-	}
-	return n
-}
-
-func imageBlocksInBlock(bm map[string]any) int {
-	if bm["type"] == "image" {
-		return 1
-	}
-	if bm["type"] == "tool_result" {
-		if arr, ok := bm["content"].([]any); ok {
-			n := 0
-			for _, b := range arr {
-				if inner, ok := b.(map[string]any); ok && inner["type"] == "image" {
-					n++
-				}
-			}
-			return n
-		}
-	}
-	return 0
-}
-
 func strField(m map[string]any, k string) string {
 	s, _ := m[k].(string)
 	return s
-}
-
-func jsonString(v any) string {
-	b, err := json.Marshal(v)
-	if err != nil {
-		return ""
-	}
-	return string(b)
 }

@@ -1,5 +1,14 @@
 package btdby4
 
+import (
+	"encoding/base64"
+	"strings"
+
+	json "github.com/goccy/go-json"
+
+	"github.com/italoalmeida0/btdby4/codec"
+)
+
 // EstimateThinkingTokens estimates billed thinking tokens hidden behind
 // an opaque encrypted payload (redacted_thinking, encrypted_content,
 // thought_signature). Provider-agnostic: unwraps the base64 envelope to
@@ -44,10 +53,10 @@ func (a *thinkingAccumulator) estimate() int {
 }
 
 const (
-	fernetOverhead = 752.0
-	fernetSlope    = 4.75
-	sigOverhead      = 150.0
-	sigSlope         = 2.76
+	fernetOverhead     = 752.0
+	fernetSlope        = 4.75
+	sigOverhead        = 150.0
+	sigSlope           = 2.76
 	jumboEnvelopeChars = 8000
 	jumboBase          = 966.0
 	jumboSlope         = 16.9
@@ -151,6 +160,127 @@ func applySafetyMargin(out *Breakdown, opts Options, nMessages, nTools, nImages 
 	if nTools > 0 {
 		margin += conservativeToolsFixed + nTools*conservativePerTool
 	}
-	margin += nImages * conservativePerImage
+	imgMargin := nImages * conservativePerImage
+	margin += imgMargin
+	out.SafetyMargin = margin
+	out.ImageMargin = imgMargin
 	out.Total += margin
+}
+
+// base64DecodedLen estimates the decoded byte length of a base64 payload in O(1)
+// without scanning or decoding megabytes of data.
+func base64DecodedLen(s string) int {
+	s = trimASCIIWhitespace(s)
+	n := len(s)
+	if n == 0 {
+		return 0
+	}
+	pad := 0
+	if n >= 1 && s[n-1] == '=' {
+		pad++
+		if n >= 2 && s[n-2] == '=' {
+			pad++
+		}
+	}
+	raw := (n*3)/4 - pad
+	if raw < 0 {
+		return 0
+	}
+	return raw
+}
+
+// stripDataURIPrefix strips an optional "data:<mime>;base64," prefix (checked
+// within the first 256 bytes) and returns (payload, detectedMime).
+func stripDataURIPrefix(s string) (payload, mime string) {
+	limit := len(s)
+	if limit > 256 {
+		limit = 256
+	}
+	if idx := strings.IndexByte(s[:limit], ','); idx >= 0 {
+		hdr := s[:idx]
+		if len(hdr) >= 5 && strings.EqualFold(hdr[:5], "data:") {
+			rest := hdr[5:]
+			if semi := strings.IndexByte(rest, ';'); semi >= 0 {
+				mime = strings.TrimSpace(rest[:semi])
+			} else {
+				mime = strings.TrimSpace(rest)
+			}
+		}
+		return s[idx+1:], mime
+	}
+	return s, ""
+}
+
+// estimateBase64DocumentTokens estimates tokens for a base64-encoded document
+// (PDF, text/*, or opaque binary file) without BPE-tokenizing raw base64 noise.
+func estimateBase64DocumentTokens(data, mediaType string) int {
+	payload, dataMime := stripDataURIPrefix(data)
+	if mediaType == "" {
+		mediaType = dataMime
+	}
+	payload = trimASCIIWhitespace(payload)
+	if payload == "" {
+		return 0
+	}
+	// Plain-text base64 documents: decode up to 4MB and count exact BPE tokens.
+	if strings.HasPrefix(strings.ToLower(mediaType), "text/") {
+		if rawLen := base64DecodedLen(payload); rawLen > 0 && rawLen <= 4*1024*1024 {
+			if dec, err := decodeBase64Flexible(payload); err == nil {
+				return codec.FastCount(string(dec))
+			}
+		}
+	}
+	rawBytes := base64DecodedLen(payload)
+	if rawBytes <= 0 {
+		return 0
+	}
+	// Binary documents (e.g. PDF): ~1 token per 100 decoded bytes (minimum 1).
+	n := rawBytes / 100
+	if n < 1 {
+		n = 1
+	}
+	return n
+}
+
+// estimateBase64AudioTokens estimates tokens for base64-encoded audio without
+// BPE-tokenizing raw base64 noise (~256 decoded bytes per token, minimum 1).
+func estimateBase64AudioTokens(data string) int {
+	payload, _ := stripDataURIPrefix(data)
+	rawBytes := base64DecodedLen(payload)
+	if rawBytes <= 0 {
+		return 0
+	}
+	n := rawBytes / 256
+	if n < 1 {
+		n = 1
+	}
+	return n
+}
+
+func decodeBase64Flexible(s string) ([]byte, error) {
+	if b, err := base64.StdEncoding.DecodeString(s); err == nil {
+		return b, nil
+	}
+	if b, err := base64.RawStdEncoding.DecodeString(strings.TrimRight(s, "=")); err == nil {
+		return b, nil
+	}
+	return base64.RawURLEncoding.DecodeString(strings.TrimRight(s, "="))
+}
+
+func jsonString(v any) string {
+	switch raw := v.(type) {
+	case nil:
+		return "null"
+	case json.RawMessage:
+		s := trimASCIIWhitespace(string(raw))
+		if s == "" {
+			return "null"
+		}
+		return s
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return ""
+	}
+	return string(b)
 }

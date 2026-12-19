@@ -1,6 +1,9 @@
 package btdby4
 
 import (
+	"runtime"
+	"sync"
+
 	json "github.com/goccy/go-json"
 
 	"github.com/italoalmeida0/btdby4/codec"
@@ -44,38 +47,111 @@ func CountResponsesRequest(req ResponsesRequest, opts Options) (Breakdown, error
 		return finishResponses(&out, req, opts)
 	}
 	out.ByMessage = make([]int, len(items))
-	for i, raw := range items {
-		it, ok := raw.(map[string]any)
-		if !ok {
-			n, err := codec.FastCountNoErr(jsonString(raw))
-			if err != nil {
-				return out, err
+	if len(items) >= 32 && runtime.GOMAXPROCS(0) > 1 {
+		byImg := make([]int, len(items))
+		countResponsesItemsParallel(items, opts, out.ByMessage, byImg, &out.Messages, &out.Images, &out.ImageCount)
+		if out.ImageCount > 0 {
+			out.ByMessageImages = byImg
+		}
+		for _, raw := range items {
+			if it, ok := raw.(map[string]any); ok && it["type"] == "reasoning" {
+				if enc, ok := it["encrypted_content"].(string); ok && enc != "" {
+					think.add(enc)
+				}
 			}
+		}
+	} else {
+		var byImg []int
+		for i, raw := range items {
+			it, ok := raw.(map[string]any)
+			if !ok {
+				n, err := codec.FastCountNoErr(jsonString(raw))
+				if err != nil {
+					return out, err
+				}
+				out.ByMessage[i] = n
+				out.Messages += n
+				continue
+			}
+			n, imgs, cnt, _ := countResponsesItemAcc(it, opts, &think)
 			out.ByMessage[i] = n
 			out.Messages += n
-			continue
+			out.Images += imgs
+			out.ImageCount += cnt
+			if cnt > 0 {
+				if byImg == nil {
+					byImg = make([]int, len(items))
+				}
+				byImg[i] = imgs
+			}
 		}
-		n, imgs, cnt, th := countResponsesItemAcc(it, opts, &think)
-		out.ByMessage[i] = n
-		out.Messages += n
-		out.Images += imgs
-		out.ImageCount += cnt
-		_ = th
+		out.ByMessageImages = byImg
 	}
-	applyThinking(&out, req, opts, &think)
+	applyThinking(&out, req, &think, nil)
 	return finishResponses(&out, req, opts)
 }
 
+func countResponsesItemsParallel(items []any, opts Options, byMsg, byImg []int, totalMsgs, totalImgs, totalImgCount *int) {
+	var wg sync.WaitGroup
+	workers := runtime.GOMAXPROCS(0)
+	if workers > len(items) {
+		workers = len(items)
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	chunk := (len(items) + workers - 1) / workers
+	msgSums := make([]int, workers)
+	imgSums := make([]int, workers)
+	cntSums := make([]int, workers)
+	for w := 0; w < workers; w++ {
+		start := w * chunk
+		end := start + chunk
+		if end > len(items) {
+			end = len(items)
+		}
+		if start >= end {
+			break
+		}
+		wg.Add(1)
+		go func(w, start, end int) {
+			defer wg.Done()
+			ms, is, cs := 0, 0, 0
+			for i := start; i < end; i++ {
+				it, ok := items[i].(map[string]any)
+				if !ok {
+					n, _ := codec.FastCountNoErr(jsonString(items[i]))
+					byMsg[i] = n
+					ms += n
+					continue
+				}
+				n, imgs, cnt, _ := countResponsesItemAcc(it, opts, nil)
+				byMsg[i] = n
+				byImg[i] = imgs
+				ms += n
+				is += imgs
+				cs += cnt
+			}
+			msgSums[w] = ms
+			imgSums[w] = is
+			cntSums[w] = cs
+		}(w, start, end)
+	}
+	wg.Wait()
+	for w := range msgSums {
+		*totalMsgs += msgSums[w]
+		*totalImgs += imgSums[w]
+		*totalImgCount += cntSums[w]
+	}
+}
+
 // CountResponsesRequestJSON counts a full request from raw JSON.
-// The request is decoded once and then counted + linearized in a
-// single walk (kvCountResponsesRequest) shared with the KV cache path.
 func CountResponsesRequestJSON(raw []byte, opts Options) (Breakdown, error) {
 	var req ResponsesRequest
 	if err := json.UnmarshalNoEscape(raw, &req); err != nil {
 		return Breakdown{}, err
 	}
-	bd, _, err := kvCountResponsesRequest(req, opts)
-	return bd, err
+	return CountResponsesRequest(req, opts)
 }
 
 // CountResponsesItem counts a single input item.
@@ -174,17 +250,33 @@ func countResponsesText(v any, opts Options) (int, error) {
 	}
 }
 
+// isResponsesMessageItem returns true for explicit "message" items and for
+// OpenAI Responses EasyInputMessage objects ({role, content}) that omit "type".
+func isResponsesMessageItem(it map[string]any) bool {
+	typ, _ := it["type"].(string)
+	if typ == "message" {
+		return true
+	}
+	if typ != "" {
+		return false
+	}
+	_, hasRole := it["role"]
+	_, hasContent := it["content"]
+	return hasRole || hasContent
+}
+
 func countResponsesItem(it map[string]any, opts Options) (tokens, images, imgCount int) {
 	n, i, c, _ := countResponsesItemAcc(it, opts, nil)
 	return n, i, c
 }
 
 func countResponsesItemAcc(it map[string]any, opts Options, acc *thinkingAccumulator) (tokens, images, imgCount, th int) {
+	if isResponsesMessageItem(it) {
+		n, imgs, cnt := countResponsesMessageContent(it["content"], opts)
+		return n, imgs, cnt, 0
+	}
 	typ, _ := it["type"].(string)
 	switch typ {
-	case "message":
-		n, imgs, cnt := countResponsesContent(asAnyArr(it["content"]), opts)
-		return n, imgs, cnt, 0
 	case "function_call":
 		total := 0
 		n, _ := codec.FastCountNoErr(strField(it, "name"))
@@ -193,14 +285,43 @@ func countResponsesItemAcc(it map[string]any, opts Options, acc *thinkingAccumul
 		total += n
 		return total, 0, 0, 0
 	case "function_call_output":
-		n, _ := codec.FastCountNoErr(callOutputString(it["output"]))
-		return n, 0, 0, 0
+		n, imgs, cnt := countResponsesCallOutput(it["output"], opts)
+		return n, imgs, cnt, 0
 	case "reasoning":
-		n, i, c, th := countResponsesReasoningAcc(it, opts, acc)
-		return n, i, c, th
+		return countResponsesReasoningAcc(it, opts, acc)
 	default:
 		n, _ := codec.FastCountNoErr(jsonString(it))
 		return n, 0, 0, 0
+	}
+}
+
+func countResponsesMessageContent(content any, opts Options) (tokens, images, imgCount int) {
+	switch c := content.(type) {
+	case nil:
+		return 0, 0, 0
+	case string:
+		n, _ := codec.FastCountNoErr(c)
+		return n, 0, 0
+	case []any:
+		return countResponsesContent(c, opts)
+	default:
+		n, _ := codec.FastCountNoErr(jsonString(c))
+		return n, 0, 0
+	}
+}
+
+func countResponsesCallOutput(output any, opts Options) (tokens, images, imgCount int) {
+	switch o := output.(type) {
+	case nil:
+		return 0, 0, 0
+	case string:
+		n, _ := codec.FastCountNoErr(o)
+		return n, 0, 0
+	case []any:
+		return countResponsesContent(o, opts)
+	default:
+		n, _ := codec.FastCountNoErr(jsonString(o))
+		return n, 0, 0
 	}
 }
 
@@ -214,29 +335,49 @@ func countResponsesContent(parts []any, opts Options) (tokens, images, imgCount 
 	return tokens, images, imgCount
 }
 
+func extractResponsesImageURL(part map[string]any) string {
+	switch v := part["image_url"].(type) {
+	case string:
+		if v != "" {
+			return v
+		}
+	case map[string]any:
+		if u, ok := v["url"].(string); ok && u != "" {
+			return u
+		}
+	}
+	u, _ := part["file_id"].(string)
+	return u
+}
+
 func countResponsesPart(part map[string]any, opts Options) (tokens, images, imgCount int) {
 	pt, _ := part["type"].(string)
 	switch pt {
-	case "input_text", "output_text", "text":
+	case "input_text", "output_text", "text", "reasoning_text", "reasoning_content", "summary_text":
 		n, _ := codec.FastCountNoErr(strField(part, "text"))
 		return n, 0, 0
-	case "reasoning_text", "reasoning_content":
-		n, _ := codec.FastCountNoErr(strField(part, "text"))
+	case "refusal":
+		s := strField(part, "refusal")
+		if s == "" {
+			s = strField(part, "text")
+		}
+		n, _ := codec.FastCountNoErr(s)
 		return n, 0, 0
 	case "input_image":
 		if opts.IgnoreImages {
 			return 0, 0, 0
 		}
-		var url string
-		url, _ = part["image_url"].(string)
-		if url == "" {
-			url, _ = part["file_id"].(string)
-		}
-		it := countChatImageURL(url)
+		it := countChatImageURL(extractResponsesImageURL(part))
 		return it, it, 1
-	case "summary_text":
-		n, _ := codec.FastCountNoErr(strField(part, "text"))
-		return n, 0, 0
+	case "input_file":
+		total := 0
+		if name := strField(part, "filename"); name != "" {
+			total += codec.FastCount(name)
+		}
+		if fd := strField(part, "file_data"); fd != "" {
+			total += estimateBase64DocumentTokens(fd, "")
+		}
+		return total, 0, 0
 	default:
 		n, _ := codec.FastCountNoErr(jsonString(part))
 		return n, 0, 0
@@ -252,13 +393,14 @@ func countResponsesPartAny(raw any, opts Options) (tokens, images, imgCount int)
 	return countResponsesPart(p, opts)
 }
 
-func countResponsesReasoning(it map[string]any, opts Options) (tokens, images, imgCount int) {
-	n, i, c, _ := countResponsesReasoningAcc(it, opts, nil)
-	return n, i, c
-}
-
 func countResponsesReasoningAcc(it map[string]any, opts Options, acc *thinkingAccumulator) (tokens, images, imgCount, th int) {
 	for _, raw := range asAnyArr(it["summary"]) {
+		if p, ok := raw.(map[string]any); ok {
+			n, _ := codec.FastCountNoErr(strField(p, "text"))
+			tokens += n
+		}
+	}
+	for _, raw := range asAnyArr(it["content"]) {
 		if p, ok := raw.(map[string]any); ok {
 			n, _ := codec.FastCountNoErr(strField(p, "text"))
 			tokens += n
@@ -274,7 +416,7 @@ func countResponsesReasoningAcc(it map[string]any, opts Options, acc *thinkingAc
 	return tokens, 0, 0, th
 }
 
-func applyThinking(out *Breakdown, req ResponsesRequest, opts Options, acc *thinkingAccumulator) {
+func applyThinking(out *Breakdown, req ResponsesRequest, acc *thinkingAccumulator, firstEncBlock *KvBlock) {
 	if acc == nil || (acc.fernetN == 0 && acc.other == 0) {
 		return
 	}
@@ -305,6 +447,12 @@ func applyThinking(out *Breakdown, req ResponsesRequest, opts Options, acc *thin
 			break
 		}
 	}
+	if firstEncBlock != nil {
+		firstEncBlock.Tokens += diff
+		if firstEncBlock.Tokens < 0 {
+			firstEncBlock.Tokens = 0
+		}
+	}
 }
 
 func countResponsesTool(t ResponsesTool) (int, error) {
@@ -332,31 +480,6 @@ func countResponsesTool(t ResponsesTool) (int, error) {
 		total += n
 	}
 	return total, nil
-}
-
-func callOutputString(output any) string {
-	if s, ok := output.(string); ok {
-		return s
-	}
-	parts := []string{}
-	for _, raw := range asAnyArr(output) {
-		if p, ok := raw.(map[string]any); ok {
-			pt, _ := p["type"].(string)
-			if (pt == "input_text" || pt == "output_text") {
-				if s, ok := p["text"].(string); ok && s != "" {
-					parts = append(parts, s)
-				}
-			}
-		}
-	}
-	out := ""
-	for i, s := range parts {
-		if i > 0 {
-			out += "\n"
-		}
-		out += s
-	}
-	return out
 }
 
 func asAnyArr(v any) []any {

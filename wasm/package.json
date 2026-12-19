@@ -1,6 +1,6 @@
 {
   "name": "btdby4-wasm",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "The fastest and most complete LLM token estimator & KV-cache prefix simulator for Node.js, Bun, Deno, and Browsers",
   "main": "./index.js",
   "module": "./index.js",
@@ -20,11 +20,10 @@
     "crypto_polyfill.js",
     "index.js",
     "index.d.ts",
-    "index.ts",
     "README.md"
   ],
   "scripts": {
-    "build": "pwsh -File build.ps1 && bun build ./index.ts --outfile ./index.js --target node",
+    "build": "node build.mjs && bun build ./index.ts --outfile ./index.js --target browser --format esm",
     "test": "bun test.ts"
   },
   "keywords": [

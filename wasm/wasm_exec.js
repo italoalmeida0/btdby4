@@ -82,14 +82,6 @@
 	}
 
 	if (!globalThis.crypto) {
-		try {
-			const nodeCrypto = typeof require !== "undefined" ? require("crypto") : null;
-			if (nodeCrypto) {
-				globalThis.crypto = nodeCrypto.webcrypto || nodeCrypto;
-			}
-		} catch {}
-	}
-	if (!globalThis.crypto) {
 		throw new Error("globalThis.crypto is not available, polyfill required (crypto.getRandomValues only)");
 	}
 
